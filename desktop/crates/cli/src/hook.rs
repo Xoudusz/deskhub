@@ -198,11 +198,14 @@ pub fn apply(
             _ => Ok(()),
         };
     }
-    // Claude Code's "waiting for your input" notice comes after a minute of quiet even
-    // while the session's own background jobs (a build, CI) still run: not waiting yet.
+    // Claude Code's "waiting for your input" notice comes after a minute of quiet. Not news
+    // when the turn already ended (idle or input: the board alerted for that, and a Dismiss
+    // must stick), nor while the session's own background jobs (a build, CI) still run.
     if event == "Notification"
         && text(data.get("notification_type")) == "idle_prompt"
-        && read_record(&path).is_some_and(|o| o["state"] == "working" && o["bg"] == true)
+        && read_record(&path).is_some_and(|o| {
+            o["state"] == "idle" || o["state"] == "input" || (o["state"] == "working" && o["bg"] == true)
+        })
     {
         return Ok(());
     }
@@ -480,12 +483,18 @@ mod tests {
         let perm = json!({"session_id": "s1", "notification_type": "permission_prompt", "message": "m"});
         apply(&sessions, "Notification", &perm, 71, Vec::new).unwrap();
         assert_eq!(read_record(&file).unwrap()["state"], "permission");
-        // Without background jobs the idle notice alerts as before.
+        // After a finished turn the idle notice changes nothing either: the board already
+        // alerted for the Stop, and a Dismiss of that alert must stick.
         let done = json!({"session_id": "s1", "last_assistant_message": "Done.", "background_tasks": []});
         apply(&sessions, "Stop", &done, 80, Vec::new).unwrap();
         assert!(read_record(&file).unwrap().get("bg").is_none());
         apply(&sessions, "Notification", &idle, 140, Vec::new).unwrap();
-        assert_eq!(read_record(&file).unwrap()["state"], "input");
+        let rec = read_record(&file).unwrap();
+        assert_eq!((rec["state"].clone(), rec["updated"].clone()), (json!("idle"), json!(80)));
+        // A session the hook never saw finish (no record yet) still alerts on the notice.
+        let other = json!({"session_id": "s2", "notification_type": "idle_prompt", "message": "m"});
+        apply(&sessions, "Notification", &other, 150, Vec::new).unwrap();
+        assert_eq!(read_record(&sessions.join("s2.json")).unwrap()["state"], "input");
         let _ = fs::remove_dir_all(&dir);
     }
 
