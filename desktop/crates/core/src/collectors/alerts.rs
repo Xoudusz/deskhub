@@ -162,6 +162,12 @@ pub fn load_sessions(root: &Path, now: f64) -> HashMap<String, Session> {
     out
 }
 
+/// Same hook event: hook times are whole seconds, but a server's are moved by a clock skew
+/// measured again on every poll (remote.rs), so they wobble by milliseconds.
+fn same_time(a: f64, b: f64) -> bool {
+    (a - b).abs() < 1.0
+}
+
 /// The session to alert about: the newest waiting one (permission, input, or idle
 /// for `idle_after` seconds), skipping dismissed and too-old ones.
 pub fn pick(
@@ -179,7 +185,7 @@ pub fn pick(
         if d.state == "idle" && age < idle_after {
             continue; // just finished: probably still being looked at
         }
-        if dismissed.get(sid) == Some(&d.updated) {
+        if dismissed.get(sid).is_some_and(|t| same_time(*t, d.updated)) {
             continue;
         }
         let newer = match best {
@@ -923,6 +929,23 @@ mod tests {
             (m["id"].as_str(), m["detail"].as_str()),
             (Some("a"), Some("Pick an option"))
         );
+    }
+
+    #[test]
+    fn a_dismissed_server_alert_stays_hidden_while_its_time_wobbles() {
+        let mut t = Tracker::default();
+        let at = |updated: f64| {
+            let mut s = sess("permission", 0.0, "", "alpha", &[]);
+            s.host = "vibecode".into();
+            s.updated = updated;
+            map(vec![("r-a", s)])
+        };
+        assert_eq!(t.poll(at(NOW - 20.0), NOW, 0, 30.0).unwrap()["id"], "r-a");
+        t.dismiss("r-a");
+        assert_eq!(t.poll(at(NOW - 20.003), NOW, 0, 30.0).unwrap(), clear_value());
+        assert!(t.poll(at(NOW - 19.996), NOW, 0, 30.0).is_none(), "skew jitter is not a new event");
+        // A real new event (a second or more later) alerts again.
+        assert_eq!(t.poll(at(NOW - 5.0), NOW, 0, 30.0).unwrap()["id"], "r-a");
     }
 
     #[test]
