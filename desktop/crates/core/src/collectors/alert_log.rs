@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use super::alerts::{Alert, Session};
+use super::alerts::{same_time, Alert, Session};
 
 pub const FILE: &str = "alert_log.jsonl";
 /// Past this size the file keeps only its newest KEEP_LINES lines.
@@ -105,7 +105,8 @@ impl Watch {
                 // The first poll only learns what is there: those records are old news.
                 None => self.primed,
                 Some((state, cause, updated)) => {
-                    *updated != s.updated
+                    // A server's times wobble by milliseconds (clock skew): not a rewrite.
+                    !same_time(*updated, s.updated)
                         && !(s.state == "working" && *state == s.state && *cause == s.cause)
                 }
             };
@@ -215,6 +216,15 @@ mod tests {
         assert_eq!(w.events(&map(&[("a", sess("working", "PostToolUse: Edit", 3.0))])).len(), 1);
         assert_eq!(w.events(&map(&[("a", sess("idle", "Stop", 4.0))])).len(), 1);
         assert_eq!(w.events(&map(&[("a", sess("idle", "Stop", 5.0))])).len(), 1);
+    }
+
+    #[test]
+    fn a_wobbling_server_time_is_not_a_new_event() {
+        let mut w = Watch::default();
+        w.events(&map(&[("r-a", sess("idle", "Stop", 1.0))]));
+        assert!(w.events(&map(&[("r-a", sess("idle", "Stop", 1.004))])).is_empty());
+        assert!(w.events(&map(&[("r-a", sess("idle", "Stop", 0.997))])).is_empty());
+        assert_eq!(w.events(&map(&[("r-a", sess("idle", "Stop", 9.0))])).len(), 1);
     }
 
     #[test]
