@@ -164,7 +164,7 @@ pub fn load_sessions(root: &Path, now: f64) -> HashMap<String, Session> {
 
 /// Same hook event: hook times are whole seconds, but a server's are moved by a clock skew
 /// measured again on every poll (remote.rs), so they wobble by milliseconds.
-fn same_time(a: f64, b: f64) -> bool {
+pub(crate) fn same_time(a: f64, b: f64) -> bool {
     (a - b).abs() < 1.0
 }
 
@@ -176,6 +176,21 @@ pub fn pick(
     idle_after: f64,
     dismissed: &HashMap<String, f64>,
 ) -> Option<Alert> {
+    pick_with(sessions, now, idle_after, |sid, t| at(dismissed, sid, t))
+}
+
+/// Whether `times` holds this very event (`t`) of session `sid`.
+fn at(times: &HashMap<String, f64>, sid: &str, t: f64) -> bool {
+    times.get(sid).is_some_and(|d| same_time(*d, t))
+}
+
+/// `pick`, skipping the events `skip(session id, updated)` names.
+fn pick_with(
+    sessions: &HashMap<String, Session>,
+    now: f64,
+    idle_after: f64,
+    skip: impl Fn(&str, f64) -> bool,
+) -> Option<Alert> {
     let mut best: Option<(&String, &Session)> = None;
     for (sid, d) in sessions {
         let age = now - d.updated;
@@ -185,7 +200,7 @@ pub fn pick(
         if d.state == "idle" && age < idle_after {
             continue; // just finished: probably still being looked at
         }
-        if dismissed.get(sid).is_some_and(|t| same_time(*t, d.updated)) {
+        if skip(sid, d.updated) {
             continue;
         }
         let newer = match best {
@@ -256,6 +271,10 @@ pub struct Tracker {
     sessions: HashMap<String, Session>,
     /// What the board was last told.
     shown: Option<Alert>,
+    /// Session id -> `updated` of the last alert the board showed for it. Once a newer
+    /// alert replaced it, that event does not come back (with a new beep) when the newer
+    /// one goes away: the user was told already.
+    announced: HashMap<String, f64>,
     /// Settings > AI "Show on PC opens" is set: a server's alerts get Show on PC, not
     /// Allow / Deny.
     pub open_remote: bool,
@@ -273,13 +292,25 @@ impl Tracker {
     ) -> Option<Value> {
         self.sessions = sessions;
         self.mark_seen(fg_pid);
-        let new = pick(&self.sessions, now, idle_after, &self.dismissed).map(|mut a| {
+        let current = self.shown.as_ref().map(|a| a.id.clone());
+        let (dismissed, announced) = (&self.dismissed, &self.announced);
+        let new = pick_with(&self.sessions, now, idle_after, |sid, t| {
+            at(dismissed, sid, t) || (current.as_deref() != Some(sid) && at(announced, sid, t))
+        })
+        .map(|mut a| {
             if self.open_remote && self.is_remote(&a.id) {
                 a.focus = true;
                 a.decide = false;
             }
             a
         });
+        if let Some(a) = &new {
+            if let Some(d) = self.sessions.get(&a.id) {
+                self.announced.insert(a.id.clone(), d.updated);
+            }
+        }
+        let live = &self.sessions;
+        self.announced.retain(|sid, _| live.contains_key(sid));
         if new == self.shown {
             return None;
         }
@@ -946,6 +977,23 @@ mod tests {
         assert!(t.poll(at(NOW - 19.996), NOW, 0, 30.0).is_none(), "skew jitter is not a new event");
         // A real new event (a second or more later) alerts again.
         assert_eq!(t.poll(at(NOW - 5.0), NOW, 0, 30.0).unwrap()["id"], "r-a");
+    }
+
+    #[test]
+    fn an_alert_replaced_by_a_newer_one_does_not_come_back() {
+        let mut t = Tracker::default();
+        let a = ("a", sess("input", 60.0, "", "alpha", &[]));
+        assert_eq!(t.poll(map(vec![a.clone()]), NOW, 0, 30.0).unwrap()["id"], "a");
+        let b = ("b", sess("permission", 5.0, "", "beta", &[]));
+        assert_eq!(t.poll(map(vec![a.clone(), b]), NOW, 0, 30.0).unwrap()["id"], "b");
+        // b answered: a was announced already, so the board clears instead of beeping again.
+        let b_done = ("b", sess("working", 0.0, "", "beta", &[]));
+        let both = map(vec![a.clone(), b_done.clone()]);
+        assert_eq!(t.poll(both.clone(), NOW, 0, 30.0).unwrap(), clear_value());
+        assert!(t.poll(both, NOW, 0, 30.0).is_none(), "stays clear");
+        // A new event in a alerts again.
+        let a2 = ("a", sess("input", 1.0, "", "alpha", &[]));
+        assert_eq!(t.poll(map(vec![a2, b_done]), NOW, 0, 30.0).unwrap()["id"], "a");
     }
 
     #[test]

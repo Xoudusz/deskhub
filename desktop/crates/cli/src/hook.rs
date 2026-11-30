@@ -209,20 +209,19 @@ pub fn apply(
     {
         return Ok(());
     }
-    let Some(mut rec) = record(event, data, now, pids) else {
+    // Claude Code's own "needs your permission" notice comes a few seconds after the
+    // permission request (or question) the hook already recorded: the same dialog, not
+    // news. Keeping the record keeps the request id for the board's Allow / Deny, and a
+    // Dismiss sticks.
+    if event == "Notification"
+        && text(data.get("notification_type")) == "permission_prompt"
+        && read_record(&path).is_some_and(|o| o["state"] == "permission" || o["state"] == "input")
+    {
+        return Ok(());
+    }
+    let Some(rec) = record(event, data, now, pids) else {
         return Ok(());
     };
-    // Claude Code's own "needs your permission" notice follows a permission request:
-    // keep that request's id and summary so the board can still answer it.
-    if event == "Notification" && rec["state"] == "permission" {
-        if let Some(old) = read_record(&path).filter(|o| o["state"] == "permission") {
-            for k in ["request", "detail"] {
-                if let Some(v) = old.get(k) {
-                    rec[k] = v.clone();
-                }
-            }
-        }
-    }
     let bytes = serde_json::to_vec(&rec).map_err(io::Error::other)?;
     store::write_atomic(&path, &bytes)
 }
@@ -249,13 +248,19 @@ pub fn record(
             // A permission dialog is showing (terminal and desktop app alike).
             let tool = text(data.get("tool_name"));
             cause = format!("PermissionRequest: {tool}");
-            let message = if tool.is_empty() {
-                String::new()
-            } else {
-                format!("Claude wants to use {tool}")
-            };
-            extra = Some((new_request(), summary(&tool, data.get("tool_input"))));
-            ("permission", message)
+            match ASKS.iter().find(|(t, _)| *t == tool) {
+                // A question or a plan to approve: answered in Claude, not with Allow / Deny.
+                Some((_, asks)) => ("input", asks.to_string()),
+                None => {
+                    let message = if tool.is_empty() {
+                        String::new()
+                    } else {
+                        format!("Claude wants to use {tool}")
+                    };
+                    extra = Some((new_request(), summary(&tool, data.get("tool_input"))));
+                    ("permission", message)
+                }
+            }
         }
         "PreToolUse" => {
             let tool = text(data.get("tool_name"));
@@ -507,10 +512,20 @@ mod tests {
         let first = read_record(&sessions.join("s1.json")).unwrap();
         let note = json!({"session_id": "s1", "notification_type": "permission_prompt", "message": "m"});
         apply(&sessions, "Notification", &note, 2, Vec::new).unwrap();
-        let now = read_record(&sessions.join("s1.json")).unwrap();
-        assert_eq!(now["request"], first["request"]);
-        assert_eq!(now["detail"], "Bash: ls");
-        assert_eq!(now["updated"], 2);
+        // The same dialog: the record (request id, time) stays, so a Dismiss sticks.
+        assert_eq!(read_record(&sessions.join("s1.json")).unwrap(), first);
+        assert_eq!(first["detail"], "Bash: ls");
+        // A question asked through a permission request is input, without Allow / Deny,
+        // and its notice changes nothing either.
+        let ask = json!({"session_id": "s2", "tool_name": "AskUserQuestion", "tool_input": {}});
+        apply(&sessions, "PermissionRequest", &ask, 3, Vec::new).unwrap();
+        let q = read_record(&sessions.join("s2.json")).unwrap();
+        assert_eq!((q["state"].as_str(), q["message"].as_str()), (Some("input"), Some(QUESTION)));
+        assert_eq!(q["cause"], "PermissionRequest: AskUserQuestion");
+        assert!(q.get("request").is_none());
+        let note2 = json!({"session_id": "s2", "notification_type": "permission_prompt", "message": "m"});
+        apply(&sessions, "Notification", &note2, 9, Vec::new).unwrap();
+        assert_eq!(read_record(&sessions.join("s2.json")).unwrap(), q);
         let _ = fs::remove_dir_all(&dir);
     }
 
