@@ -567,6 +567,10 @@ def answer_question(cfg, text, lang, ctx, memory, chat=ollama_chat, deadline=Non
     for q, a in memory.history():
         messages.append({"role": "user", "content": q})
         messages.append({"role": "assistant", "content": a})
+    if messages[1:]:
+        # Right before the question: a small model otherwise follows the history's language.
+        language = "German" if lang == "de" else "English"
+        messages.append({"role": "system", "content": f"Answer the next question in {language}."})
     messages.append({"role": "user", "content": text})
     msg = chat(cfg, messages, tools=TOOLS, timeout=round_timeout(deadline, clock))
     timer = None
@@ -865,6 +869,7 @@ def make_server(bind, token, model, detector=None, langs=None, debug_dir=None,
             if not answer_lock.acquire(blocking=False):
                 self._send(503, {"error": "busy"})
                 return n
+            reply = (500, {"error": "answer failed"})
             try:
                 t0 = time.monotonic()
                 deadline = clock() + ANSWER_DEADLINE
@@ -875,7 +880,7 @@ def make_server(bind, token, model, detector=None, langs=None, debug_dir=None,
                                                           deadline, clock)
                 except LlmError as e:
                     print(f"voice: llm failed: {e}", file=sys.stderr, flush=True)
-                    self._send(502, {"error": "llm unavailable"})
+                    reply = (502, {"error": "llm unavailable"})
                     return n
                 t1 = time.monotonic()
                 memory.add(text, answer, lang)
@@ -892,13 +897,16 @@ def make_server(bind, token, model, detector=None, langs=None, debug_dir=None,
                     file=sys.stderr,
                     flush=True,
                 )
-                self._send(200, {"answer": answer, "language": lang, "timer_seconds": timer,
-                                 "audio_b64": audio})
+                reply = (200, {"answer": answer, "language": lang, "timer_seconds": timer,
+                               "audio_b64": audio})
             except Exception as e:
                 print(f"voice: answer failed: {type(e).__name__}", file=sys.stderr, flush=True)
-                self._send(500, {"error": "answer failed"})
+                reply = (500, {"error": "answer failed"})
             finally:
+                # Free before replying: the client may send its next question the moment it
+                # has this answer.
                 answer_lock.release()
+                self._send(*reply)
             return n
 
         def _transcribe(self):

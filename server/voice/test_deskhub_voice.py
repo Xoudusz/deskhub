@@ -725,8 +725,11 @@ def test_answer_history_sent(answer_env):
     assert msgs[1:] == [
         {"role": "user", "content": "Was ist die Hauptstadt von Australien?"},
         {"role": "assistant", "content": "Canberra."},
+        {"role": "system", "content": "Answer the next question in German."},
         {"role": "user", "content": "Und von Neuseeland?"},
     ]
+    # No history: no reminder, the system prompt already names the language.
+    assert [m["role"] for m in fo.calls[0]["messages"]] == ["system", "user"]
 
 
 def test_tts_voice_choice(tmp_path):
