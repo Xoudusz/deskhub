@@ -41,6 +41,8 @@ curl -s -X POST http://SERVER:8792/v1/transcribe \
 
 Audio and text are never logged.
 
+Privacy: debug recordings are off by default. When `DESKHUB_VOICE_DEBUG_DIR` is set, the service stores the audio and the transcribed text on the server only, and deletes them after 24 h. Startup logs a line when this is on.
+
 ## Environment
 
 | Variable | Default | Meaning |
@@ -51,4 +53,5 @@ Audio and text are never logged.
 | `DESKHUB_VOICE_MODEL` | `small` | faster-whisper model name |
 | `DESKHUB_VOICE_LANGS` | `de,en` | comma list of allowed spoken languages. With more than one, a small detector model picks the language per recording, then the main model transcribes in it; with one, detection is skipped and the detector is not loaded |
 | `DESKHUB_VOICE_DETECT_MODEL` | `tiny` | faster-whisper model used only for language detection (extra ~75 MB download, loaded at start) |
+| `DESKHUB_VOICE_DEBUG_DIR` | unset (off) | if set, each transcription saves `<UTC time>-<hex>.wav` + `.json` (language, detector probabilities, timings, text) there, mode 0600; files older than 24 h are deleted on each save |
 | `HF_HOME` | - | model download cache |

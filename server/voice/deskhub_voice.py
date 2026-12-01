@@ -5,9 +5,13 @@ LAN-only plain HTTP. POST /v1/transcribe with raw s16le 16 kHz mono PCM.
 import hmac
 import json
 import os
+import re
+import secrets
 import sys
 import threading
 import time
+import wave
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import numpy as np
@@ -15,6 +19,8 @@ import numpy as np
 MAX_BODY = 400_000
 MIN_BODY = 3200
 READ_TIMEOUT = 15
+DEBUG_KEEP_SECS = 24 * 3600
+DEBUG_NAME = re.compile(r"^\d{8}T\d{6}Z-[0-9a-f]{4}\.(wav|json)$")
 
 
 def pcm_to_float32(data: bytes) -> np.ndarray:
@@ -80,10 +86,14 @@ def pick_language(all_probs, langs) -> str:
     return best
 
 
-def transcribe(model, audio, langs=None, detector=None):
-    """Return (text, language). With several langs a small detector model picks one."""
+def transcribe(model, audio, langs=None, detector=None, info=None):
+    """Return (text, language). With several langs a small detector model picks one.
+
+    If info is a dict it is filled with detector probabilities and timings (debug only).
+    """
     langs = langs or ["de"]
     t0 = time.monotonic()
+    all_probs = None
     if len(langs) == 1 or detector is None:
         picked = langs[0]
     else:
@@ -101,6 +111,14 @@ def transcribe(model, audio, langs=None, detector=None):
         condition_on_previous_text=False,
     )
     text = " ".join(s.text.strip() for s in segments).strip()
+    if info is not None:
+        probs = [(l, float(p)) for l, p in (all_probs or [])]
+        info["probs_allowed"] = {l: round(p, 4) for l, p in probs if l in langs}
+        info["probs_top3"] = {
+            l: round(p, 4) for l, p in sorted(probs, key=lambda x: -x[1])[:3]
+        }
+        info["detect_ms"] = int((t1 - t0) * 1000)
+        info["total_ms"] = int((time.monotonic() - t0) * 1000)
     print(
         f"voice: language={picked} detect_ms={int((t1 - t0) * 1000)} "
         f"ms={int((time.monotonic() - t0) * 1000)}",
@@ -108,6 +126,62 @@ def transcribe(model, audio, langs=None, detector=None):
         flush=True,
     )
     return text, picked
+
+
+def prune_debug(dirpath, now=None) -> None:
+    cutoff = (time.time() if now is None else now) - DEBUG_KEEP_SECS
+    for name in os.listdir(dirpath):
+        if not DEBUG_NAME.match(name):
+            continue
+        path = os.path.join(dirpath, name)
+        try:
+            if os.stat(path).st_mtime < cutoff:
+                os.remove(path)
+        except OSError:
+            pass
+
+
+def prune_loop(dirpath, interval=3600) -> None:
+    """Prune once now, then every interval seconds (daemon thread), so 24 h holds without traffic."""
+    def run():
+        while True:
+            try:
+                prune_debug(dirpath)
+            except Exception as e:
+                print(f"voice: debug prune failed: {type(e).__name__}", file=sys.stderr, flush=True)
+            time.sleep(interval)
+
+    threading.Thread(target=run, daemon=True, name="debug-prune").start()
+
+
+def save_debug(dirpath, pcm: bytes, text, lang, info, total_ms=None) -> None:
+    """Write <ts>-<hex>.wav + .json (mode 0600), then prune files older than 24 h."""
+    os.makedirs(dirpath, mode=0o700, exist_ok=True)
+    os.chmod(dirpath, 0o700)
+    pcm = pcm[: len(pcm) // 2 * 2]
+    stem = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + secrets.token_hex(2)
+    wav_path = os.path.join(dirpath, stem + ".wav")
+    json_path = os.path.join(dirpath, stem + ".json")
+    meta = {
+        "language": lang,
+        "probs_allowed": info.get("probs_allowed", {}),
+        "probs_top3": info.get("probs_top3", {}),
+        "duration_s": round(len(pcm) / 2 / 16000, 3),
+        "bytes": len(pcm),
+        "detect_ms": info.get("detect_ms"),
+        "total_ms": total_ms if total_ms is not None else info.get("total_ms"),
+        "text": text,
+    }
+    fd = os.open(wav_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as f, wave.open(f, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(16000)
+        w.writeframes(pcm)
+    fd = os.open(json_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(meta, f, ensure_ascii=False)
+    prune_debug(dirpath)
 
 
 def load_model(langs):
@@ -134,7 +208,7 @@ def load_model(langs):
     return model, detector
 
 
-def make_server(bind, token, model, detector=None, langs=None) -> ThreadingHTTPServer:
+def make_server(bind, token, model, detector=None, langs=None, debug_dir=None) -> ThreadingHTTPServer:
     langs = langs or ["de"]
     lock = threading.Lock()
 
@@ -222,8 +296,17 @@ def make_server(bind, token, model, detector=None, langs=None) -> ThreadingHTTPS
                 self._send(503, {"error": "busy"})
                 return n
             try:
-                text, lang = transcribe(model, pcm_to_float32(data), langs, detector)
+                info = {} if debug_dir else None
+                ts = time.monotonic()
+                text, lang = transcribe(model, pcm_to_float32(data), langs, detector, info)
+                total_ms = int((time.monotonic() - ts) * 1000)
                 self._send(200, {"text": text, "language": lang})
+                if debug_dir:
+                    try:
+                        save_debug(debug_dir, data, text, lang, info, total_ms)
+                    except Exception as e:
+                        print(f"voice: debug save failed: {type(e).__name__}",
+                              file=sys.stderr, flush=True)
             except Exception:
                 self._send(500, {"error": "transcription failed"})
             finally:
@@ -254,8 +337,13 @@ def main() -> int:
             file=sys.stderr,
         )
         return 2
+    debug_dir = os.environ.get("DESKHUB_VOICE_DEBUG_DIR", "").strip() or None
     model, detector = load_model(langs)
-    srv = make_server((host or "0.0.0.0", int(port)), token, model, detector, langs)
+    srv = make_server((host or "0.0.0.0", int(port)), token, model, detector, langs, debug_dir)
+    if debug_dir:
+        print(f"deskhub-voice: debug saving ON: {debug_dir} (audio+text kept 24 h)",
+              file=sys.stderr, flush=True)
+        prune_loop(debug_dir)
     print(f"deskhub-voice: listening on {bind}", file=sys.stderr, flush=True)
     try:
         srv.serve_forever()
