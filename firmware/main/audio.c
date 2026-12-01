@@ -36,7 +36,8 @@ static const char *TAG = "audio";
 
 // Microphone gain (ES7210 PGA, 0-37.5 dB). Tune on the board if speech is too quiet
 // or clips.
-#define MIC_GAIN_DB 30.0f
+#define MIC_GAIN_DB 36.0f
+#define MIC_SETTLE_MS 50      // dropped after open: ES7210 power-up pop
 #define REC_CHUNK   320        // frames per read (20 ms)
 #define REC_MAX     (AUDIO_REC_RATE * AUDIO_REC_MAX_MS / 1000)   // samples (mono)
 
@@ -175,14 +176,16 @@ static void audio_task(void *arg)
 
 // ---- microphone ------------------------------------------------------------------
 
-// Stereo frames (left = MIC1, right = MIC2) to mono: the average of both. Returns the
+// Stereo frames (left = MIC1, right = MIC2) to mono: the saturated sum of both. Returns the
 // sum of squares of the mono samples (for the level) and tracks each side's peak.
 static uint64_t downmix(const int16_t *lr, int16_t *mono, int frames, int *peak_l, int *peak_r)
 {
     uint64_t sq = 0;
     for (int i = 0; i < frames; i++) {
         int l = lr[2 * i], r = lr[2 * i + 1];
-        int m = (l + r) / 2;
+        int m = l + r;
+        if (m > 32767) m = 32767;
+        else if (m < -32768) m = -32768;
         mono[i] = (int16_t)m;
         sq += (uint64_t)((int64_t)m * m);
         if (abs(l) > *peak_l) *peak_l = abs(l);
@@ -191,14 +194,15 @@ static uint64_t downmix(const int16_t *lr, int16_t *mono, int frames, int *peak_
     return sq;
 }
 
-// Loudness 0-100: -60 dBFS (room hush) to -10 dBFS (loud speech), from the RMS.
+// Loudness 0-100: -48 dBFS (room hush) to +2 dBFS (loud speech), from the RMS. The window sits
+// 12 dB above the old -60..-10 because of the 36 dB gain and the L+R sum.
 static int level_from(uint64_t sq, int frames)
 {
     if (frames <= 0) return 0;
     float rms = sqrtf((float)sq / (float)frames);
     if (rms < 1.0f) return 0;
     float db = 20.0f * log10f(rms / 32768.0f);
-    int v = (int)((db + 60.0f) * 2.0f);
+    int v = (int)((db + 48.0f) * 2.0f);
     return v < 0 ? 0 : v > 100 ? 100 : v;
 }
 
@@ -231,7 +235,13 @@ static void record(void)
     size_t n = 0;
     int peak_l = 0, peak_r = 0;
     bool failed = false;
-    while (!atomic_load(&s_rec_stop) && n < REC_MAX) {
+    // Read and drop the first MIC_SETTLE_MS: not stored, not metered.
+    for (int settle = RATE * MIC_SETTLE_MS / 1000; settle > 0 && !failed; ) {
+        int frames = settle < REC_CHUNK ? settle : REC_CHUNK;
+        if (esp_codec_dev_read(s_mic, chunk, frames * 2 * (int)sizeof(int16_t)) != ESP_CODEC_DEV_OK) failed = true;
+        settle -= frames;
+    }
+    while (!failed && !atomic_load(&s_rec_stop) && n < REC_MAX) {
         int frames = REC_MAX - n < REC_CHUNK ? (int)(REC_MAX - n) : REC_CHUNK;
         if (esp_codec_dev_read(s_mic, chunk, frames * 2 * (int)sizeof(int16_t)) != ESP_CODEC_DEV_OK) {
             failed = true;
