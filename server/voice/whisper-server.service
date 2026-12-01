@@ -6,7 +6,7 @@ After=network.target
 # Runs as the deskhub-voice user (see deskhub-voice.service). Listens on 127.0.0.1 only;
 # deskhub-voice reaches it via DESKHUB_VOICE_WHISPER_URL=http://127.0.0.1:8910.
 User=deskhub-voice
-Environment=LD_LIBRARY_PATH=/opt/whisper-cpp/cuda/lib
+Environment=LD_LIBRARY_PATH=/opt/whisper-cpp/cuda/lib:/opt/whisper-cpp/build/bin
 ExecStart=/opt/whisper-cpp/build/bin/whisper-server -m /opt/whisper-cpp/models/ggml-large-v3-turbo-q5_0.bin --host 127.0.0.1 --port 8910 -t 4 -l auto -nlp
 Restart=on-failure
 NoNewPrivileges=true
