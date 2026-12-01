@@ -385,7 +385,7 @@ The P4 also has microphones. With voice input on, the Claude page shows a mic bu
 ![Voice input on the Claude page](docs/screenshots/voice-done.png)
 
 - The microphone is on only while the red dot shows. Leaving the page, the screen going dark or the PC disconnecting stops a recording.
-- The board sends the recording to the desktop app, and the app sends it to the `deskhub-voice` service on your own server. That service turns German or English speech into text with Whisper on the CPU: no cloud, no paid API. Nothing is stored.
+- The board sends the recording to the desktop app, and the app sends it to the `deskhub-voice` service on your own server. That service turns German or English speech into text with Whisper on the CPU, or on an NVIDIA GPU if you set up whisper.cpp (faster): no cloud, no paid API. Nothing is stored.
 - Install the service with [server/voice/README.md](server/voice/README.md). It uses the same token as the server relay.
 - In the desktop app, open Settings > AI > Voice input, turn it on and enter the service address (for example `http://192.168.1.10:8792`).
 - The 4.3B has no microphone, so it never shows the button. Sounds are muted while a recording runs.
