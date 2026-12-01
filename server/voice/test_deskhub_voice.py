@@ -313,3 +313,47 @@ def test_debug_save_error_does_not_fail(tmp_path, capsys):
     assert code == 200 and body["text"] == "Grüße öffne Äpfel"
     err = capsys.readouterr().err
     assert "debug save failed" in err and "Grüße" not in err and "Äpfel" not in err
+
+
+def test_prepare_audio_drops_first_50ms():
+    a = np.full(1600, 0.5, dtype=np.float32)
+    assert len(dv.prepare_audio(a)) == 800
+
+
+def test_prepare_audio_short_clip_not_dropped():
+    a = np.full(800, 0.5, dtype=np.float32)
+    assert len(dv.prepare_audio(a)) == 800
+
+
+def test_prepare_audio_normalizes_to_target():
+    a = np.full(4000, 0.1, dtype=np.float32)
+    out = dv.prepare_audio(a)
+    assert np.abs(out).max() == pytest.approx(0.9, abs=1e-3)
+
+
+def test_prepare_audio_gain_cap():
+    a = np.full(4000, 0.01, dtype=np.float32)
+    out = dv.prepare_audio(a)
+    assert np.abs(out).max() == pytest.approx(0.2, abs=1e-3)
+
+
+def test_prepare_audio_silent_unchanged():
+    a = np.zeros(4000, dtype=np.float32)
+    assert np.array_equal(dv.prepare_audio(a), a[800:])
+    assert len(dv.prepare_audio(np.zeros(0, dtype=np.float32))) == 0
+
+
+def test_prepare_audio_attenuates_only_when_clipping():
+    a = np.full(4000, 1.0, dtype=np.float32)
+    assert np.abs(dv.prepare_audio(a)).max() == pytest.approx(0.9, abs=1e-3)
+    b = np.full(4000, 0.95, dtype=np.float32)
+    assert np.abs(dv.prepare_audio(b)).max() == pytest.approx(0.9, abs=1e-3)
+
+
+def test_prepare_audio_click_robust():
+    rng = np.random.default_rng(0)
+    a = (rng.standard_normal(16000) * 0.03).clip(-0.1, 0.1).astype(np.float32)
+    a[8000] = 1.0  # one stray full-scale click
+    out = dv.prepare_audio(a)
+    assert np.abs(out[:7000]).max() > 0.3  # speech gained up, not held down by the click
+    assert np.abs(out).max() <= 1.0

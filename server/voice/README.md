@@ -22,6 +22,8 @@ systemctl enable --now deskhub-voice
 
 First start downloads the `small` model (~480 MB) into `/opt/deskhub-voice/models`; the port opens once the model is loaded.
 
+Before recognition the service drops the first 50 ms (mic power-up pop) and peak-normalizes the clip to -1 dBFS (99.9th percentile, gain capped at 20x); saved debug audio stays the original.
+
 ## Test
 
 ```sh

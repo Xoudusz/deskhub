@@ -31,6 +31,30 @@ def pcm_to_float32(data: bytes) -> np.ndarray:
     return np.frombuffer(data, dtype="<i2").astype(np.float32) / 32768.0
 
 
+SETTLE_SAMPLES = 800  # 50 ms: mic power-up pop
+TARGET_PEAK = 0.9
+MAX_GAIN = 20.0
+
+
+def prepare_audio(audio: np.ndarray) -> np.ndarray:
+    """Drop the first 50 ms (mic pop), then peak-normalize to 0.9 (99.9th percentile of |x|).
+
+    Gain is capped at 20x; never attenuates unless the peak is above the target.
+    Empty or silent input is returned unchanged.
+    """
+    if len(audio) > SETTLE_SAMPLES:
+        audio = audio[SETTLE_SAMPLES:]
+    if len(audio) == 0:
+        return audio
+    peak = float(np.percentile(np.abs(audio), 99.9))
+    if peak <= 1e-6:
+        return audio
+    gain = min(TARGET_PEAK / peak, MAX_GAIN)
+    if gain == 1.0:
+        return audio
+    return np.clip(audio * gain, -1.0, 1.0).astype(np.float32)
+
+
 def check_auth(header, token: str) -> bool:
     if not token or not header:
         return False
@@ -298,7 +322,7 @@ def make_server(bind, token, model, detector=None, langs=None, debug_dir=None) -
             try:
                 info = {} if debug_dir else None
                 ts = time.monotonic()
-                text, lang = transcribe(model, pcm_to_float32(data), langs, detector, info)
+                text, lang = transcribe(model, prepare_audio(pcm_to_float32(data)), langs, detector, info)
                 total_ms = int((time.monotonic() - ts) * 1000)
                 self._send(200, {"text": text, "language": lang})
                 if debug_dir:
