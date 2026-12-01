@@ -167,6 +167,9 @@ void shortcuts_set_online(bool online);
 void ui_send_media(const char *cmd, int value);
 
 void timer_page_create(lv_obj_t *page);
+// Sets the timer to `seconds` (1-86400) and starts it, replacing one running or finished
+// (a voice answer). LVGL context (display_lock held).
+void timer_start(int seconds);
 lv_font_t *ui_timer_font(void);
 // Show text (e.g. a countdown) on a rail tab instead of its icon; NULL restores the icon.
 void ui_rail_set_text(int page, const char *text);

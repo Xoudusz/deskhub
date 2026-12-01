@@ -227,14 +227,19 @@ typedef struct {
 } hub_net_t;
 
 // Voice input on the AI page (push-to-talk, boards with a microphone): the board
-// records, sends "VOC1" + PCM to the app, and shows the app's transcript.
-typedef enum { VOICE_IDLE, VOICE_LISTENING, VOICE_WORKING, VOICE_DONE, VOICE_ERROR } hub_voice_state_t;
+// records, sends "VOC1" + PCM to the app, and shows the app's transcript. With answers on,
+// the app then thinks (THINKING), speaks the answer ("SPK1" PCM) and sends it (ANSWER).
+typedef enum {
+    VOICE_IDLE, VOICE_LISTENING, VOICE_WORKING, VOICE_DONE, VOICE_ERROR, VOICE_THINKING, VOICE_ANSWER
+} hub_voice_state_t;
 #define HUB_VOICE_MAX_MS 10000   // recording cap
 #define HUB_VOICE_TEXT 400
 typedef struct {
     hub_voice_state_t state;
     int level;          // 0-100, while listening
     int elapsed_ms;     // recording so far, while listening
-    uint32_t since_ms;  // lv_tick_get() when the state was entered
-    char text[HUB_VOICE_TEXT];   // transcript (DONE) or error (ERROR)
+    uint32_t since_ms;  // lv_tick_get() when the state was entered (ANSWER: when speech ended)
+    char text[HUB_VOICE_TEXT];     // transcript (DONE, THINKING, ANSWER, ERROR when known)
+    char answer[HUB_VOICE_TEXT];   // the answer (ANSWER) or the error (ERROR)
+    int timer_s;        // ANSWER: a timer the answer started (0 = none)
 } hub_voice_t;

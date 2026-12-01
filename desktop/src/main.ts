@@ -948,6 +948,8 @@ function aiHtml(): string {
       "Tap the mic on the board's Claude page to speak. Needs the ESP32-P4 board and the deskhub-voice service; uses the server token above."),
     row("Voice service address", `<input class="txt" data-k="aiVoiceUrl" value="${esc(a.voice_url)}" placeholder="http://192.168.1.10:8792" spellcheck="false">`,
       "Empty = off. Plain HTTP: use it on your own network only"),
+    row("Answer questions", tgl(`data-k="aiVoiceAnswers"`, a.voice_answers),
+      "The board speaks a short answer from the local assistant on your server. Off: it only shows what you said."),
   ].join(""));
   const alerts = card("Alerts", "Shows on the board when Claude Code waits for you", [
     row("Waiting alerts", tgl(`data-k="aiAlerts"`, a.alerts)),
@@ -1520,6 +1522,9 @@ main.addEventListener("change", e => {
       return;
     case "aiVoice":
       void save({ ai: { voice: on } });
+      return;
+    case "aiVoiceAnswers":
+      void save({ ai: { voice_answers: on } });
       return;
     case "aiRemoteUrl": {
       const v = t.value.trim().replace(/\/+$/, "");

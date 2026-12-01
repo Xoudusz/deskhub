@@ -223,6 +223,9 @@ pub struct Ai {
     /// The deskhub-voice service, e.g. "http://192.168.68.107:8792" ("" = none). It uses
     /// the server token (secrets::REMOTE_TOKEN).
     pub voice_url: String,
+    /// The board speaks a short answer from the local assistant (deskhub-voice /v1/answer).
+    /// Off: it only shows the transcript.
+    pub voice_answers: bool,
 }
 
 impl Default for Ai {
@@ -236,6 +239,7 @@ impl Default for Ai {
             remote_open: String::new(),
             voice: false,
             voice_url: String::new(),
+            voice_answers: true,
         }
     }
 }
@@ -1272,6 +1276,9 @@ mod tests {
         s.merge_patch(json!({"ai": {"voice": true, "voice_url": "http://h:8792"}}));
         assert!(s.ai.voice);
         assert_eq!(s.ai.voice_url, "http://h:8792");
+        assert!(old.ai.voice_answers, "answers default on, old files load");
+        s.merge_patch(json!({"ai": {"voice_answers": false}}));
+        assert!(!s.ai.voice_answers);
     }
 
     #[test]

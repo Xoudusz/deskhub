@@ -68,6 +68,12 @@ void ui_pair_hide(void);
 // a microphone only); turning it off stops a recording.
 void ui_set_voice(bool enabled);
 // The app's answer to a recording ({"type":"voice"}): VOICE_WORKING, VOICE_DONE with the
-// transcript, VOICE_ERROR with the error. The board only takes it while it waits for one;
+// transcript, VOICE_THINKING with the transcript, VOICE_ANSWER with transcript, answer and a
+// timer it started (timer_s > 0 starts the Timer page), VOICE_ERROR with the error in
+// `answer` (and the transcript, when known). The board only takes it while it waits for one;
 // the simulator takes any state, VOICE_LISTENING with level/elapsed_ms included, to preview it.
-void ui_voice_result(hub_voice_state_t state, const char *text, int level, int elapsed_ms);
+void ui_voice_result(hub_voice_state_t state, const char *text, const char *answer, int timer_s, int level,
+                     int elapsed_ms);
+// The panel waits for an answer (VOICE_THINKING): a spoken one ("SPK1") is played only then.
+// Call with display_lock() held.
+bool ui_voice_thinking(void);

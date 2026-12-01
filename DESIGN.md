@@ -312,9 +312,13 @@ while recording) at the top right of the history card's header, only with the la
 alert (surface, 1 px border, card radius): a 24 px slot (12 px `error` dot blinking between
 100 % and 30 % while listening; else a 24 px icon: hourglass `text-muted`, check `success`,
 error `error`), a 24 px title ("Listening", "Transcribing...", "You said", "Nothing heard",
-"Voice input failed"), then the level bar (`ui_bar`, `data.series-1`) with "0:07 / 0:10" (20,
-`text-muted`) or the wrapped text (20; transcript and errors `text`, notes `text-muted`), and a
-14 px `text-muted` hint at the bottom ("Tap to close"). A tap on the panel closes it.
+"Thinking...", "Voice input failed", or the transcript itself over an answer, one line with
+dots), then the level bar (`ui_bar`, `data.series-1`) with "0:07 / 0:10" (20,
+`text-muted`) or the wrapped text (20; transcript, answer and errors `text`, notes and the
+transcript while thinking `text-muted`; an error under a known transcript shows it quoted
+first), and a 14 px `text-muted` hint at the bottom ("Tap to close", "Timer 5:00 started").
+The mic button hides while transcribing or thinking and stays over an answer (a tap stops the
+speech and records again). A tap on the panel closes it (and stops a spoken answer).
 
 App components (`styles.css`, `settings.css`): card `.swc` (1 px line, radius 10, header tinted
 accent 10 %, uppercase accent label), row `.swr`, button (panel, 1 px line, radius 8; `.on` =

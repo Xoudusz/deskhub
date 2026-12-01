@@ -80,7 +80,9 @@ void sounds_event(sound_event_t ev)
 {
     load();
     if (s_cfg.mute || ev < 0 || ev >= SOUND_EV_COUNT) return;
-    audio_play((sound_t)s_cfg.sound[ev]);
+    // The timer alarm cuts off a spoken answer; other sounds wait their turn (are skipped).
+    if (ev == SOUND_EV_TIMER) audio_play_alarm((sound_t)s_cfg.sound[ev]);
+    else audio_play((sound_t)s_cfg.sound[ev]);
 }
 
 void sounds_test(const char *name)

@@ -181,6 +181,12 @@ impl ServiceHandle {
         let _ = self.out_tx.send(Out::Json(msg));
     }
 
+    /// Queue a one-off binary frame for the board (e.g. spoken answer audio). Like `send`:
+    /// not stored, so never resent after a reconnect.
+    pub fn send_bin(&self, frame: Vec<u8>) {
+        let _ = self.out_tx.send(Out::Bin(frame));
+    }
+
     /// Publish the current state for `key` (e.g. "stats"): sent now if connected, and
     /// resent after every reconnect until replaced.
     pub fn publish(&self, key: &str, msg: Value) {
@@ -244,6 +250,11 @@ impl Publisher {
     /// One-off message (not resent after reconnect).
     pub fn send(&self, msg: Value) {
         let _ = self.out_tx.send(Out::Json(msg));
+    }
+
+    /// One-off binary frame (not resent after reconnect).
+    pub fn send_bin(&self, frame: Vec<u8>) {
+        let _ = self.out_tx.send(Out::Bin(frame));
     }
 
     fn publish_out(&self, key: &str, out: Out) {
@@ -766,6 +777,31 @@ mod tests {
             next_json(&mut ws).await,
             json!({"type": "media", "title": "two"})
         );
+        svc.stop();
+    }
+
+    #[tokio::test]
+    async fn send_bin_is_one_off_and_not_resent() {
+        let (listener, port) = bind().await;
+        let svc = Service::start_with(settings_for(port, "secret"), fast());
+        let mut ws = accept(&listener).await;
+        handshake(&mut ws, "secret").await;
+        next_json(&mut ws).await; // layout
+        next_json(&mut ws).await; // home
+        wait_state(&svc, State::Connected).await;
+        svc.send_bin(b"SPK1one".to_vec());
+        svc.publisher().send_bin(b"SPK1two".to_vec());
+        let a = timeout(WAIT, ws.next()).await.unwrap().unwrap().unwrap();
+        assert_eq!(a, Message::binary(b"SPK1one".to_vec()));
+        let b = timeout(WAIT, ws.next()).await.unwrap().unwrap().unwrap();
+        assert_eq!(b, Message::binary(b"SPK1two".to_vec()));
+
+        drop(ws);
+        let mut ws = accept(&listener).await;
+        handshake(&mut ws, "secret").await;
+        next_json(&mut ws).await; // layout
+        next_json(&mut ws).await; // home
+        assert!(timeout(Duration::from_millis(300), ws.next()).await.is_err(), "nothing resent");
         svc.stop();
     }
 

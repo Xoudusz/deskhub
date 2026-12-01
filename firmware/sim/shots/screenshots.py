@@ -250,6 +250,11 @@ VOICE_SHOTS = [
     ("voice-working", {"type": "voice", "state": "working"}),
     ("voice-done", {"type": "voice", "state": "done", "text": "Wie wird das Wetter morgen in Wien?"}),
     ("voice-error", {"type": "voice", "state": "error", "error": "Speech recognition is not set up on the PC"}),
+    ("voice-thinking", {"type": "voice", "state": "thinking", "text": "Wie wird das Wetter morgen in Wien?"}),
+    ("voice-answer", {"type": "voice", "state": "answer", "text": "Wie wird das Wetter morgen in Wien?",
+                      "answer": "Morgen wird es in Wien bewölkt bei 3 bis 9 Grad."}),
+    ("voice-answer-timer", {"type": "voice", "state": "answer", "text": "Stell einen Timer auf fünf Minuten",
+                            "answer": "Timer für fünf Minuten gestartet.", "timer": 300}),
 ]
 
 # Screenshot name -> page shown. The tour animation uses the same order.

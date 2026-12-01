@@ -19,15 +19,28 @@ void audio_init(void);
 bool audio_available(void);
 // Volume 0-100 for the next sounds.
 void audio_set_volume(int volume);
-// Returns at once; a newer sound cuts off one still playing. Skipped while recording.
+// Returns at once; a newer sound cuts off one still playing. Skipped while recording and
+// while a spoken answer plays.
 void audio_play(sound_t s);
+// Like audio_play, but cuts off a spoken answer instead of being skipped (the timer alarm).
+void audio_play_alarm(sound_t s);
+
+// Spoken answers (voice.c): 16 kHz mono 16-bit PCM from the app, copied to PSRAM (a newer
+// clip replaces one still playing) and played on the audio task at the sound volume.
+// Returns at once; false while recording, without a speaker or without memory.
+bool audio_play_pcm(const int16_t *mono16k, size_t n);
+// Stops the clip and frees it. Safe when none plays.
+void audio_stop_clip(void);
+// A clip is queued or playing.
+bool audio_clip_active(void);
 
 // Microphone (P4 board: ES7210). The mic is powered only while a recording runs.
 // None of these block: a task records 16 kHz mono 16-bit PCM, up to AUDIO_REC_MAX_MS.
 #define AUDIO_REC_RATE 16000
 #define AUDIO_REC_MAX_MS 10000
 bool audio_mic_available(void);
-// Starts a recording; false when there is no mic or one is still running.
+// Starts a recording (stops a spoken answer first); false when there is no mic or one is
+// still running.
 bool audio_rec_start(void);
 // Stops and keeps what was recorded (audio_rec_finished() turns true soon after).
 void audio_rec_stop(void);

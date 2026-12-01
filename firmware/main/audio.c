@@ -2,7 +2,8 @@
 // bus) and I2S, amplifier enabled on GPIO53. Pins and codec settings follow
 // Waveshare's BSP (esp32_p4_wifi6_touch_lcd_4_3 1.0.1). Sounds are synthesised
 // here, so there are no sound files; the codec is opened per sound, so the
-// amplifier is off (no hiss) while nothing plays.
+// amplifier is off (no hiss) while nothing plays. Spoken answers from the app (audio_play_pcm)
+// play on the same task, a chunk at a time.
 //
 // Microphone: ES7210 ADC on the same I2C bus and I2S port (duplex, data in on GPIO11),
 // as in the BSP. It records for voice input (voice.c) and is powered only while a
@@ -21,6 +22,7 @@
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 
 static const char *TAG = "audio";
@@ -56,6 +58,18 @@ static atomic_bool s_rec_running, s_rec_stop, s_rec_drop, s_rec_done;
 static atomic_bool s_playing;          // the audio task has the output device open (or is about to)
 static volatile int s_rec_level;
 #define PLAY_WAIT_MS 200               // longest a recording waits for a sound to stop
+
+// Queue messages: a sound_t, or MSG_CLIP for the spoken answer.
+#define MSG_CLIP SOUND_COUNT
+
+// Spoken answer (audio_play_pcm): mono 16 kHz PCM in PSRAM. s_clip_mx guards the pointer,
+// length and generation; the audio task copies one chunk at a time under it, so the UI
+// and the web socket task can replace or free the clip without waiting for the playback.
+static SemaphoreHandle_t s_clip_mx;
+static int16_t *s_clip;
+static size_t s_clip_len;
+static uint32_t s_clip_gen;            // bumped on every replace or stop
+static atomic_bool s_clip_active;      // queued or playing
 
 // One note: frequency, length, how fast it fades (time constant), overtone mix.
 typedef struct {
@@ -165,12 +179,76 @@ static void play(sound_t s)
     atomic_store(&s_playing, false);
 }
 
+// Frees the clip of generation `gen` once it has played (or could not), unless a newer one
+// replaced it meanwhile.
+static void clip_done(uint32_t gen)
+{
+    xSemaphoreTake(s_clip_mx, portMAX_DELAY);
+    if (gen == s_clip_gen) {
+        free(s_clip);
+        s_clip = NULL;
+        s_clip_len = 0;
+        atomic_store(&s_clip_active, false);
+    }
+    xSemaphoreGive(s_clip_mx);
+}
+
+static void play_clip(void)
+{
+    static int16_t buf[CHUNK * 2];
+    xSemaphoreTake(s_clip_mx, portMAX_DELAY);
+    const uint32_t gen = s_clip_gen;
+    const bool have = s_clip != NULL;
+    xSemaphoreGive(s_clip_mx);
+    if (!have) return;   // stopped before it started
+    esp_codec_dev_sample_info_t fs = {
+        .bits_per_sample = 16,
+        .channel = 2,
+        .channel_mask = 0x03,
+        .sample_rate = RATE,
+        .mclk_multiple = 256,
+    };
+    // Same handshake with the recorder as play().
+    atomic_store(&s_playing, true);
+    if (atomic_load(&s_rec_running)) {
+        atomic_store(&s_playing, false);
+        clip_done(gen);
+        return;
+    }
+    if (esp_codec_dev_open(s_dev, &fs) != ESP_CODEC_DEV_OK) {
+        ESP_LOGW(TAG, "codec open failed");
+        atomic_store(&s_playing, false);
+        clip_done(gen);
+        return;
+    }
+    esp_codec_dev_set_out_vol(s_dev, s_volume);
+    bool go = silence(20, buf);   // let the amplifier settle
+    for (size_t pos = 0; go;) {
+        int frames = 0;
+        xSemaphoreTake(s_clip_mx, portMAX_DELAY);
+        if (s_clip && s_clip_gen == gen && pos < s_clip_len) {
+            frames = s_clip_len - pos < CHUNK ? (int)(s_clip_len - pos) : CHUNK;
+            for (int k = 0; k < frames; k++) buf[2 * k] = buf[2 * k + 1] = s_clip[pos + k];
+        }
+        xSemaphoreGive(s_clip_mx);
+        if (frames == 0) break;   // played to the end, stopped or replaced
+        pos += frames;
+        go = write_frames(buf, frames);
+    }
+    if (go) silence(40, buf);     // flush the DMA buffers before the amp goes off
+    esp_codec_dev_close(s_dev);
+    atomic_store(&s_playing, false);
+    clip_done(gen);
+}
+
 static void audio_task(void *arg)
 {
     (void)arg;
-    sound_t s;
+    int msg;
     for (;;) {
-        if (xQueueReceive(s_queue, &s, portMAX_DELAY) == pdTRUE) play(s);
+        if (xQueueReceive(s_queue, &msg, portMAX_DELAY) != pdTRUE) continue;
+        if (msg == MSG_CLIP) play_clip();
+        else play((sound_t)msg);
     }
 }
 
@@ -335,6 +413,9 @@ bool audio_rec_start(void)
     // and the rec task waits for it to close the output device (record()). Never blocks here.
     atomic_store(&s_rec_running, true);
     xQueueReset(s_queue);
+    // After the reset: a clip queued before it is freed here (not left "active" with its
+    // message dropped), and audio_play_pcm() sees s_rec_running from now on.
+    audio_stop_clip();   // no spoken answer into the recording
     xTaskNotifyGive(s_rec_task);
     return true;
 }
@@ -446,8 +527,9 @@ void audio_init(void)
     };
     s_dev = esp_codec_dev_new(&dev);
     if (!s_dev) return;
-    s_queue = xQueueCreate(2, sizeof(sound_t));
-    if (!s_queue || xTaskCreate(audio_task, "audio", 4096, NULL, 3, NULL) != pdPASS) {
+    s_queue = xQueueCreate(2, sizeof(int));
+    s_clip_mx = xSemaphoreCreateMutex();
+    if (!s_queue || !s_clip_mx || xTaskCreate(audio_task, "audio", 4096, NULL, 3, NULL) != pdPASS) {
         s_dev = NULL;
         return;
     }
@@ -465,10 +547,86 @@ void audio_set_volume(int volume)
     s_volume = volume < 0 ? 0 : volume > 100 ? 100 : volume;
 }
 
+// Every queue reset and send happens under s_clip_mx, together with the clip state it
+// depends on: a sound can't reset the queue between a clip being marked active and its
+// MSG_CLIP being queued, so an active clip always has its message waiting or playing.
+static void queue_msg_locked(int msg)
+{
+    xQueueReset(s_queue);   // newest wins
+    xQueueSend(s_queue, &msg, 0);
+}
+
+// Drops the clip (s_clip_mx held); returns the buffer for the caller to free after unlocking.
+static int16_t *clip_clear_locked(void)
+{
+    int16_t *old = s_clip;
+    s_clip = NULL;
+    s_clip_len = 0;
+    s_clip_gen++;
+    atomic_store(&s_clip_active, false);
+    return old;
+}
+
 void audio_play(sound_t s)
 {
     if (!s_dev || s <= SOUND_OFF || s >= SOUND_COUNT) return;
-    if (atomic_load(&s_rec_running)) return;   // no sounds into the recording
-    xQueueReset(s_queue);   // newest wins
-    xQueueSend(s_queue, &s, 0);
+    if (atomic_load(&s_rec_running)) return;    // no sounds into the recording
+    xSemaphoreTake(s_clip_mx, portMAX_DELAY);
+    if (!atomic_load(&s_clip_active)) queue_msg_locked((int)s);   // never over a spoken answer
+    xSemaphoreGive(s_clip_mx);
+}
+
+void audio_play_alarm(sound_t s)
+{
+    if (!s_dev || s <= SOUND_OFF || s >= SOUND_COUNT) return;
+    if (atomic_load(&s_rec_running)) return;
+    xSemaphoreTake(s_clip_mx, portMAX_DELAY);
+    int16_t *old = clip_clear_locked();   // the alarm wins over a spoken answer
+    queue_msg_locked((int)s);
+    xSemaphoreGive(s_clip_mx);
+    free(old);
+}
+
+bool audio_play_pcm(const int16_t *mono16k, size_t n)
+{
+    if (!s_dev || !mono16k || n == 0 || atomic_load(&s_rec_running)) return false;
+    int16_t *copy = heap_caps_malloc(n * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!copy) {
+        ESP_LOGE(TAG, "no memory for a spoken answer");
+        return false;
+    }
+    memcpy(copy, mono16k, n * sizeof(int16_t));
+    xSemaphoreTake(s_clip_mx, portMAX_DELAY);
+    // Checked again under the lock: audio_rec_start() sets s_rec_running, resets the queue,
+    // then clears the clip under this lock, so a clip either sees the recording here or is
+    // cleared after it.
+    if (atomic_load(&s_rec_running)) {
+        xSemaphoreGive(s_clip_mx);
+        free(copy);
+        return false;
+    }
+    int16_t *old = s_clip;
+    s_clip = copy;
+    s_clip_len = n;
+    s_clip_gen++;
+    atomic_store(&s_clip_active, true);
+    queue_msg_locked(MSG_CLIP);
+    xSemaphoreGive(s_clip_mx);
+    free(old);
+    ESP_LOGI(TAG, "speaking %u ms", (unsigned)(n * 1000 / RATE));
+    return true;
+}
+
+void audio_stop_clip(void)
+{
+    if (!s_clip_mx) return;
+    xSemaphoreTake(s_clip_mx, portMAX_DELAY);
+    int16_t *old = clip_clear_locked();
+    xSemaphoreGive(s_clip_mx);
+    free(old);
+}
+
+bool audio_clip_active(void)
+{
+    return atomic_load(&s_clip_active);
 }
