@@ -22,6 +22,7 @@ pub mod power;
 pub mod remote;
 pub mod shortcuts;
 pub mod stats;
+pub mod voice;
 pub mod steam;
 pub mod theme;
 
@@ -63,5 +64,6 @@ pub fn start_all(handle: &ServiceHandle) -> remote::RemoteRx {
     tokio::spawn(calendar::run(Ctx::new(handle, &rx)));
     tokio::spawn(github::run(Ctx::new(handle, &rx)));
     tokio::spawn(net::run(Ctx::new(handle, &rx)));
+    tokio::spawn(voice::run(Ctx::new(handle, &rx)));
     rx
 }

@@ -15,6 +15,7 @@
 #include <time.h>
 #include "sdkconfig.h"
 #include "ui.h"
+#include "voice.h"
 
 static const char *TAG = "display";
 
@@ -227,16 +228,20 @@ static void idle_check(void)
         if (s_screen_on) apply_brightness();
     }
     int64_t idle = now - s_last_activity_us;
+    // Going dark (screen off, or the clock screensaver) also stops a voice recording.
     if (s_dark_mode != PC_SLEEP_NONE && idle > DARK_WAKE_US) {
         if (s_dark_mode == PC_SLEEP_OFF && s_screen_on) {
+            voice_abort();
             board_backlight(false);
             s_screen_on = false;
         } else if (s_dark_mode == PC_SLEEP_CLOCK && !ui_saver_shown()) {
+            voice_abort();
             ui_saver_show(true);
         }
     }
     const int off_min = hubcfg()->screen_off_min;
     if (off_min > 0 && s_screen_on && idle > (int64_t)off_min * 60 * 1000000) {
+        voice_abort();
         board_backlight(false);
         s_screen_on = false;
     }

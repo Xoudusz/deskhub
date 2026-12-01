@@ -16,6 +16,7 @@
 #include "nvs.h"
 #include "sdkconfig.h"
 #include "ui_internal.h"
+#include "voice.h"
 #include "src/widgets/label/lv_label_private.h"   // the text offset, for ui_marquee()
 
 static const char *TAG = "ui";
@@ -448,6 +449,7 @@ void ui_show_page(int page)
     }
     if (page < 0 || page >= PAGE_COUNT || page == s_page) return;
     if (!(g_pages_mask & (1u << page))) page = PAGE_HOME;  // turned off in config
+    if (s_page == PAGE_CLAUDE && page != PAGE_CLAUDE) voice_abort();   // no recording off the AI page
     // Instant switch: hiding/showing redraws only the page area once.
     for (int i = 0; i < PAGE_COUNT; i++) {
         bool on = i == page;
@@ -809,7 +811,10 @@ static void tick_cb(lv_timer_t *t)
     if (pc != g_pc_online) {
         g_pc_online = pc;
         shortcuts_set_online(pc);
-        if (!pc) g_media.active = false;
+        if (!pc) {
+            g_media.active = false;
+            voice_abort();   // nobody to send a recording to
+        }
         // Pages show "PC offline" hints, so redraw them on every change.
         media_refresh();
         home_refresh_media();

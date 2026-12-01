@@ -82,6 +82,8 @@ type Settings = {
     idle_alert_seconds: number;  // default 30
     remote_url: string;          // deskhub-relay of a server ("" = off); its token: remote_token_set (credential store "remote-claude-token")
     remote_open: string;         // a server's alert: "Show on PC" focuses this program (e.g. "Termius.exe") or opens it / a path / URL; "" = Allow / Deny on the board
+    voice: boolean;              // voice input from the board mic button (collectors/voice.rs)
+    voice_url: string;           // deskhub-voice service, e.g. http://192.168.1.10:8792 ("" = off); uses the server token
   };
   tiles: {                       // Shortcuts page, max 16; default = config.example.toml tiles
     label: string; icon: string; color: string;   // icon: a board icon name, color "#rrggbb"

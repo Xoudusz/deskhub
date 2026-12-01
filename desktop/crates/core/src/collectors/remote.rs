@@ -1,7 +1,8 @@
 //! Claude Code on a server (Settings > AI): polls a deskhub-relay (crate::relay) for its
 //! sessions and hourly usage. The alerts and ai collectors read the result from `Ctx.remote`:
 //! server sessions become alerts labelled with the server's name, server usage is counted
-//! with this PC's. Limits are not fetched: the server uses the same Claude account.
+//! with this PC's. The server's plan limits (/v1/limits) are kept too; the ai collector
+//! shows them when they are newer than this PC's own reading.
 //!
 //! Replies are untrusted LAN data: size-capped, at most MAX_SESSIONS sessions, text folded
 //! to ASCII and cut, ids sanitised. Session times are moved onto this PC's clock.
@@ -44,6 +45,9 @@ pub struct RemoteSnap {
     pub sessions: HashMap<String, Session>,
     /// Hourly records (`ts` = hour start) plus one zero record at the last activity.
     pub usage: Vec<Usage>,
+    /// The server's plan limits `{five_hour, seven_day, updated}`; None when it has none
+    /// (or is an older relay without /v1/limits).
+    pub limits: Option<Value>,
 }
 
 pub type RemoteRx = watch::Receiver<Arc<RemoteSnap>>;
@@ -52,10 +56,15 @@ pub fn channel() -> (watch::Sender<Arc<RemoteSnap>>, RemoteRx) {
     watch::channel(Arc::new(RemoteSnap::default()))
 }
 
+/// Seconds to add to a server time to put it on this PC's clock, from a /v1/sessions reply.
+pub fn clock_skew(v: &Value, local_now: f64) -> Result<f64> {
+    let server_now = v["now"].as_f64().context("reply without the server's time")?;
+    Ok(local_now - server_now)
+}
+
 /// A /v1/sessions reply: the server's name and its sessions, times moved by the clock gap.
 pub fn parse_sessions(v: &Value, local_now: f64) -> Result<(String, HashMap<String, Session>)> {
-    let server_now = v["now"].as_f64().context("reply without the server's time")?;
-    let skew = local_now - server_now;
+    let skew = clock_skew(v, local_now)?;
     let host = ascii_fold(v["host"].as_str().unwrap_or("server"), 20);
     let mut out = HashMap::new();
     let Some(list) = v["sessions"].as_object() else {
@@ -117,6 +126,36 @@ pub fn parse_usage(v: &Value) -> Result<(i64, Option<Vec<Usage>>)> {
     Ok((rev, Some(out)))
 }
 
+/// A /v1/limits reply: only `five_hour` / `seven_day` windows with a percentage and a reset,
+/// and `updated`. None when no window is left (`{}`, an error body, an older relay).
+pub fn parse_limits(v: &Value) -> Option<Value> {
+    let mut out = serde_json::Map::new();
+    for name in ["five_hour", "seven_day"] {
+        let w = &v[name];
+        if let (Some(pct), Some(reset)) = (w["pct"].as_f64(), w["reset"].as_i64()) {
+            if pct.is_finite() && reset > 0 {
+                out.insert(name.into(), serde_json::json!({"pct": pct.clamp(0.0, 1000.0), "reset": reset}));
+            }
+        }
+    }
+    if out.is_empty() {
+        return None;
+    }
+    out.insert("updated".into(), serde_json::json!(v["updated"].as_i64().unwrap_or(0)));
+    Some(Value::Object(out))
+}
+
+/// Limits from parse_limits with `updated` (the server's clock) moved onto this PC's clock by
+/// `skew` (clock_skew), as session times are, so it compares with this PC's readings. The
+/// resets stay: they are Anthropic's times, not the server's clock. `updated` 0 (unknown)
+/// stays 0.
+pub fn limits_to_this_clock(mut limits: Value, skew: f64) -> Value {
+    if let Some(u) = limits["updated"].as_i64().filter(|u| *u > 0) {
+        limits["updated"] = serde_json::json!(u + skew.round() as i64);
+    }
+    limits
+}
+
 fn now_secs() -> f64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -163,7 +202,7 @@ pub async fn decide(url: &str, id: &str, request: &str, behavior: &str) -> Resul
     }
 }
 
-fn token() -> Result<String> {
+pub(crate) fn token() -> Result<String> {
     secrets::system_store_for(secrets::REMOTE_TOKEN)
         .get()
         .map_err(|e| anyhow::anyhow!("credential store: {e:#}"))?
@@ -199,7 +238,9 @@ pub async fn run(tx: watch::Sender<Arc<RemoteSnap>>, mut settings: watch::Receiv
         let result = async {
             let token = token()?;
             let v = get_json(&client, &format!("{url}/v1/sessions"), &token).await?;
-            let (host, sessions) = parse_sessions(&v, now_secs())?;
+            let local_now = now_secs();
+            let skew = clock_skew(&v, local_now)?;
+            let (host, sessions) = parse_sessions(&v, local_now)?;
             snap.host = host;
             snap.sessions = sessions;
             if tick % USAGE_EVERY == 0 {
@@ -208,6 +249,11 @@ pub async fn run(tx: watch::Sender<Arc<RemoteSnap>>, mut settings: watch::Receiv
                 rev = r;
                 if let Some(u) = usage {
                     snap.usage = u;
+                }
+                // Optional: an older relay (404) or a failure leaves the sessions and usage alone.
+                match get_json(&client, &format!("{url}/v1/limits"), &token).await {
+                    Ok(v) => snap.limits = parse_limits(&v).map(|l| limits_to_this_clock(l, skew)),
+                    Err(e) => log::debug!("remote claude limits: {e:#}"),
                 }
             }
             anyhow::Ok(())
@@ -226,6 +272,7 @@ pub async fn run(tx: watch::Sender<Arc<RemoteSnap>>, mut settings: watch::Receiv
                 snap.error = format!("{e:#}");
                 if fails >= FAILS_BEFORE_CLEAR {
                     snap.sessions.clear();
+                    snap.limits = None;
                 }
                 // Ask for everything again once it answers.
                 rev = -1;
@@ -270,6 +317,43 @@ mod tests {
         assert!(a.pids.is_empty());
         assert!(s.contains_key("badid"));
         assert!(parse_sessions(&json!({"sessions": {}}), 0.0).is_err());
+    }
+
+    #[test]
+    fn limits_are_cleaned() {
+        let v = json!({"five_hour": {"pct": 42.5, "reset": 5000},
+                       "seven_day": {"pct": "x", "reset": 9000}, "updated": 4000, "extra": 1});
+        assert_eq!(
+            parse_limits(&v),
+            Some(json!({"five_hour": {"pct": 42.5, "reset": 5000}, "updated": 4000}))
+        );
+        assert_eq!(parse_limits(&json!({})), None);
+        assert_eq!(parse_limits(&json!({"error": "not found"})), None);
+    }
+
+    #[test]
+    fn limits_are_moved_to_this_clock() {
+        use crate::collectors::ai::claude_limits;
+        const NOW: i64 = 1_795_435_200;
+        // This PC read its own limits a minute ago.
+        let local = json!({"five_hour": {"pct": 10.0, "reset": NOW + 3600}, "updated": NOW - 60});
+        let server = |server_now: i64, age: i64| {
+            let skew = clock_skew(&json!({"now": server_now as f64}), NOW as f64).unwrap();
+            let raw = json!({"five_hour": {"pct": 77.0, "reset": NOW + 7200}, "updated": server_now - age});
+            limits_to_this_clock(parse_limits(&raw).unwrap(), skew)
+        };
+        // Server clock an hour behind, reading 10 s old: newer, it wins.
+        let r = server(NOW - 3600, 10);
+        assert_eq!(r["updated"], NOW - 10);
+        assert_eq!(r["five_hour"]["reset"], NOW + 7200); // resets are not moved
+        assert_eq!(claude_limits(None, NOW * 1000, Some(&local), Some(&r))["five_hour"]["pct"], 77.0);
+        // Server clock an hour ahead, reading 10 min old: older, this PC's stays.
+        let r = server(NOW + 3600, 600);
+        assert_eq!(r["updated"], NOW - 600);
+        assert_eq!(claude_limits(None, NOW * 1000, Some(&local), Some(&r))["five_hour"]["pct"], 10.0);
+        // Unknown `updated` stays unknown.
+        let r = limits_to_this_clock(json!({"five_hour": {"pct": 1.0, "reset": 1}, "updated": 0}), 99.0);
+        assert_eq!(r["updated"], 0);
     }
 
     #[test]

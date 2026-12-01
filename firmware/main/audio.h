@@ -7,6 +7,8 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
 
 typedef enum { SOUND_OFF, SOUND_CHIME, SOUND_BELL, SOUND_BEEP, SOUND_SOFT, SOUND_COUNT } sound_t;
 
@@ -17,8 +19,26 @@ void audio_init(void);
 bool audio_available(void);
 // Volume 0-100 for the next sounds.
 void audio_set_volume(int volume);
-// Returns at once; a newer sound cuts off one still playing.
+// Returns at once; a newer sound cuts off one still playing. Skipped while recording.
 void audio_play(sound_t s);
+
+// Microphone (P4 board: ES7210). The mic is powered only while a recording runs.
+// None of these block: a task records 16 kHz mono 16-bit PCM, up to AUDIO_REC_MAX_MS.
+#define AUDIO_REC_RATE 16000
+#define AUDIO_REC_MAX_MS 10000
+bool audio_mic_available(void);
+// Starts a recording; false when there is no mic or one is still running.
+bool audio_rec_start(void);
+// Stops and keeps what was recorded (audio_rec_finished() turns true soon after).
+void audio_rec_stop(void);
+// Stops and drops it.
+void audio_rec_abort(void);
+bool audio_rec_active(void);     // started and not finished yet
+bool audio_rec_finished(void);   // a recording waits to be taken
+int audio_rec_level(void);       // 0-100, loudness of the last few ms
+// The finished recording (valid until the next audio_rec_start); clears "finished".
+// NULL when none waits.
+const int16_t *audio_rec_take(size_t *samples);
 
 // ---- sounds.c: settings and events ----
 sound_t sound_from_name(const char *name);

@@ -3,7 +3,13 @@
 // Waveshare's BSP (esp32_p4_wifi6_touch_lcd_4_3 1.0.1). Sounds are synthesised
 // here, so there are no sound files; the codec is opened per sound, so the
 // amplifier is off (no hiss) while nothing plays.
+//
+// Microphone: ES7210 ADC on the same I2C bus and I2S port (duplex, data in on GPIO11),
+// as in the BSP. It records for voice input (voice.c) and is powered only while a
+// recording runs: the input device is opened per recording and closed after it.
 #include <math.h>
+#include <stdatomic.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "audio.h"
@@ -11,6 +17,7 @@
 #include "driver/i2s_std.h"
 #include "esp_codec_dev.h"
 #include "esp_codec_dev_defaults.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
@@ -22,13 +29,32 @@ static const char *TAG = "audio";
 #define PIN_BCLK  12
 #define PIN_WS    10
 #define PIN_DOUT  9
+#define PIN_DIN   11
 #define PIN_PA    53
 #define RATE      16000
 #define CHUNK     256          // frames per write (16 ms)
 
+// Microphone gain (ES7210 PGA, 0-37.5 dB). Tune on the board if speech is too quiet
+// or clips.
+#define MIC_GAIN_DB 30.0f
+#define REC_CHUNK   320        // frames per read (20 ms)
+#define REC_MAX     (AUDIO_REC_RATE * AUDIO_REC_MAX_MS / 1000)   // samples (mono)
+
 static esp_codec_dev_handle_t s_dev;
 static QueueHandle_t s_queue;
 static volatile int s_volume = 60;
+
+static esp_codec_dev_handle_t s_mic;   // NULL: no microphone
+static TaskHandle_t s_rec_task;
+static int16_t *s_rec_buf;             // REC_MAX samples in PSRAM, allocated on first use
+static volatile size_t s_rec_len;      // published by the release store of s_rec_done
+// Shared between the UI, the rec task and the audio task. s_rec_running and s_playing use
+// sequentially consistent stores and loads: each side stores its own flag, then reads the
+// other's, so a sound and a recording never both see the I2S port free.
+static atomic_bool s_rec_running, s_rec_stop, s_rec_drop, s_rec_done;
+static atomic_bool s_playing;          // the audio task has the output device open (or is about to)
+static volatile int s_rec_level;
+#define PLAY_WAIT_MS 200               // longest a recording waits for a sound to stop
 
 // One note: frequency, length, how fast it fades (time constant), overtone mix.
 typedef struct {
@@ -59,11 +85,11 @@ static const tune_t TUNES[SOUND_COUNT] = {
 };
 
 // Writes `frames` stereo frames from `buf`. Returns false when a newer sound is
-// waiting, so the current one stops.
+// waiting or a recording started, so the current one stops (within one chunk, 16 ms).
 static bool write_frames(int16_t *buf, int frames)
 {
     esp_codec_dev_write(s_dev, buf, frames * 2 * sizeof(int16_t));
-    return uxQueueMessagesWaiting(s_queue) == 0;
+    return uxQueueMessagesWaiting(s_queue) == 0 && !atomic_load(&s_rec_running);
 }
 
 static bool play_note(const note_t *n, int16_t *buf)
@@ -114,8 +140,16 @@ static void play(sound_t s)
         .sample_rate = RATE,
         .mclk_multiple = 256,
     };
+    // Claim the port first, then look for a recording (see s_playing): the rec task does the
+    // same the other way round, so at most one of the two opens a device.
+    atomic_store(&s_playing, true);
+    if (atomic_load(&s_rec_running)) {
+        atomic_store(&s_playing, false);
+        return;
+    }
     if (esp_codec_dev_open(s_dev, &fs) != ESP_CODEC_DEV_OK) {
         ESP_LOGW(TAG, "codec open failed");
+        atomic_store(&s_playing, false);
         return;
     }
     esp_codec_dev_set_out_vol(s_dev, s_volume);
@@ -127,6 +161,7 @@ static void play(sound_t s)
     }
     if (go) silence(40, buf);     // flush the DMA buffers before the amp goes off
     esp_codec_dev_close(s_dev);
+    atomic_store(&s_playing, false);
 }
 
 static void audio_task(void *arg)
@@ -138,12 +173,209 @@ static void audio_task(void *arg)
     }
 }
 
+// ---- microphone ------------------------------------------------------------------
+
+// Stereo frames (left = MIC1, right = MIC2) to mono: the average of both. Returns the
+// sum of squares of the mono samples (for the level) and tracks each side's peak.
+static uint64_t downmix(const int16_t *lr, int16_t *mono, int frames, int *peak_l, int *peak_r)
+{
+    uint64_t sq = 0;
+    for (int i = 0; i < frames; i++) {
+        int l = lr[2 * i], r = lr[2 * i + 1];
+        int m = (l + r) / 2;
+        mono[i] = (int16_t)m;
+        sq += (uint64_t)((int64_t)m * m);
+        if (abs(l) > *peak_l) *peak_l = abs(l);
+        if (abs(r) > *peak_r) *peak_r = abs(r);
+    }
+    return sq;
+}
+
+// Loudness 0-100: -60 dBFS (room hush) to -10 dBFS (loud speech), from the RMS.
+static int level_from(uint64_t sq, int frames)
+{
+    if (frames <= 0) return 0;
+    float rms = sqrtf((float)sq / (float)frames);
+    if (rms < 1.0f) return 0;
+    float db = 20.0f * log10f(rms / 32768.0f);
+    int v = (int)((db + 60.0f) * 2.0f);
+    return v < 0 ? 0 : v > 100 ? 100 : v;
+}
+
+static void record(void)
+{
+    // A sound still playing sees s_rec_running and stops within one chunk; wait for it to
+    // close the output device before this task opens the input one on the same port.
+    const TickType_t t0 = xTaskGetTickCount();
+    while (atomic_load(&s_playing)) {
+        if (xTaskGetTickCount() - t0 > pdMS_TO_TICKS(PLAY_WAIT_MS)) {
+            ESP_LOGW(TAG, "speaker still busy: recording skipped");
+            return;
+        }
+        vTaskDelay(1);
+    }
+    // Same format as the speaker (both share the I2S clocks in duplex): 16 kHz, 16 bit, stereo.
+    esp_codec_dev_sample_info_t fs = {
+        .bits_per_sample = 16,
+        .channel = 2,
+        .channel_mask = 0x03,
+        .sample_rate = RATE,
+        .mclk_multiple = 256,
+    };
+    if (esp_codec_dev_open(s_mic, &fs) != ESP_CODEC_DEV_OK) {
+        ESP_LOGW(TAG, "mic open failed");
+        return;
+    }
+    esp_codec_dev_set_in_gain(s_mic, MIC_GAIN_DB);
+    static int16_t chunk[REC_CHUNK * 2];   // internal RAM: DMA copies land here first
+    size_t n = 0;
+    int peak_l = 0, peak_r = 0;
+    bool failed = false;
+    while (!atomic_load(&s_rec_stop) && n < REC_MAX) {
+        int frames = REC_MAX - n < REC_CHUNK ? (int)(REC_MAX - n) : REC_CHUNK;
+        if (esp_codec_dev_read(s_mic, chunk, frames * 2 * (int)sizeof(int16_t)) != ESP_CODEC_DEV_OK) {
+            failed = true;
+            break;
+        }
+        uint64_t sq = downmix(chunk, s_rec_buf + n, frames, &peak_l, &peak_r);
+        n += frames;
+        s_rec_len = n;
+        s_rec_level = level_from(sq, frames);
+    }
+    esp_codec_dev_close(s_mic);   // powers the ADC and the mics down
+    // Length and peaks only: never the audio itself.
+    ESP_LOGI(TAG, "recorded %u samples (%u ms), peak L %d R %d%s%s", (unsigned)n, (unsigned)(n * 1000 / RATE),
+             peak_l, peak_r, failed ? ", read failed" : "", atomic_load(&s_rec_drop) ? ", dropped" : "");
+    s_rec_level = 0;
+    // Release: s_rec_len and the samples are visible to whoever sees s_rec_done.
+    if (!failed && !atomic_load(&s_rec_drop) && n > 0) atomic_store_explicit(&s_rec_done, true, memory_order_release);
+}
+
+static void rec_task(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        record();
+        // After s_rec_done (seq_cst, so also a release): a reader that sees "not running"
+        // also sees "done". voice_poll() reads running first for that reason.
+        atomic_store(&s_rec_running, false);
+    }
+}
+
+// ES7210 on the touch bus, reading the I2S port's data in. A missing chip leaves s_mic NULL;
+// the speaker keeps working.
+static void mic_init(const audio_codec_data_if_t *data_if)
+{
+    audio_codec_i2c_cfg_t i2c_cfg = {
+        .port = 1,
+        .addr = ES7210_CODEC_DEFAULT_ADDR,
+        .bus_handle = board_i2c_bus(),
+    };
+    const audio_codec_ctrl_if_t *ctrl_if = audio_codec_new_i2c_ctrl(&i2c_cfg);
+    // Defaults as the BSP: slave mode, MIC1 + MIC2 (left / right slot), 30 dB.
+    es7210_codec_cfg_t es = {.ctrl_if = ctrl_if};
+    const audio_codec_if_t *codec = ctrl_if ? es7210_codec_new(&es) : NULL;
+    if (!codec) {
+        ESP_LOGW(TAG, "ES7210 not found: no microphone");
+        return;
+    }
+    esp_codec_dev_cfg_t dev = {
+        .dev_type = ESP_CODEC_DEV_TYPE_IN,
+        .codec_if = codec,
+        .data_if = data_if,
+    };
+    esp_codec_dev_handle_t mic = esp_codec_dev_new(&dev);
+    if (!mic) return;
+    // Open and close once: closing powers the ADC down, which creating it doesn't.
+    esp_codec_dev_sample_info_t fs = {
+        .bits_per_sample = 16, .channel = 2, .channel_mask = 0x03, .sample_rate = RATE, .mclk_multiple = 256,
+    };
+    if (esp_codec_dev_open(mic, &fs) != ESP_CODEC_DEV_OK) {
+        ESP_LOGW(TAG, "mic open failed: no microphone");
+        return;
+    }
+    esp_codec_dev_close(mic);
+    if (xTaskCreate(rec_task, "rec", 4096, NULL, 3, &s_rec_task) != pdPASS) return;
+    s_mic = mic;
+    ESP_LOGI(TAG, "microphone ready");
+}
+
+bool audio_mic_available(void)
+{
+    return s_mic != NULL;
+}
+
+bool audio_rec_start(void)
+{
+    if (!s_mic || atomic_load(&s_rec_running)) return false;
+    if (!s_rec_buf) {
+        s_rec_buf = heap_caps_malloc(REC_MAX * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!s_rec_buf) {
+            ESP_LOGE(TAG, "no memory for a recording");
+            return false;
+        }
+    }
+    s_rec_len = 0;
+    s_rec_level = 0;
+    atomic_store(&s_rec_done, false);
+    atomic_store(&s_rec_stop, false);
+    atomic_store(&s_rec_drop, false);
+    // Running first, then drop queued sounds: a sound playing now stops at its next chunk,
+    // and the rec task waits for it to close the output device (record()). Never blocks here.
+    atomic_store(&s_rec_running, true);
+    xQueueReset(s_queue);
+    xTaskNotifyGive(s_rec_task);
+    return true;
+}
+
+void audio_rec_stop(void)
+{
+    atomic_store(&s_rec_stop, true);
+}
+
+void audio_rec_abort(void)
+{
+    atomic_store(&s_rec_drop, true);
+    atomic_store(&s_rec_stop, true);
+    atomic_store(&s_rec_done, false);
+}
+
+bool audio_rec_active(void)
+{
+    return atomic_load(&s_rec_running);
+}
+
+bool audio_rec_finished(void)
+{
+    return atomic_load_explicit(&s_rec_done, memory_order_acquire);
+}
+
+int audio_rec_level(void)
+{
+    return s_rec_level;
+}
+
+const int16_t *audio_rec_take(size_t *samples)
+{
+    if (!atomic_load_explicit(&s_rec_done, memory_order_acquire)) {
+        if (samples) *samples = 0;
+        return NULL;
+    }
+    atomic_store(&s_rec_done, false);
+    if (samples) *samples = s_rec_len;
+    return s_rec_buf;
+}
+
+// ---- setup -----------------------------------------------------------------------
+
 void audio_init(void)
 {
-    i2s_chan_handle_t tx = NULL;
+    // Duplex on I2S0 (as the BSP): TX to the ES8311, RX from the ES7210, same clocks.
+    i2s_chan_handle_t tx = NULL, rx = NULL;
     i2s_chan_config_t chan = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
     chan.auto_clear = true;
-    if (i2s_new_channel(&chan, &tx, NULL) != ESP_OK) {
+    if (i2s_new_channel(&chan, &tx, &rx) != ESP_OK) {
         ESP_LOGE(TAG, "i2s channel");
         return;
     }
@@ -155,7 +387,7 @@ void audio_init(void)
             .bclk = PIN_BCLK,
             .ws = PIN_WS,
             .dout = PIN_DOUT,
-            .din = I2S_GPIO_UNUSED,
+            .din = PIN_DIN,
         },
     };
     std.clk_cfg.mclk_multiple = I2S_MCLK_MULTIPLE_256;
@@ -163,7 +395,13 @@ void audio_init(void)
         ESP_LOGE(TAG, "i2s init");
         return;
     }
-    audio_codec_i2s_cfg_t i2s_cfg = {.port = I2S_NUM_0, .tx_handle = tx};
+    // RX starts enabled as in the BSP; the microphone device disables it again when
+    // mic_init() closes it, and enables it only while it records.
+    if (i2s_channel_init_std_mode(rx, &std) != ESP_OK || i2s_channel_enable(rx) != ESP_OK) {
+        ESP_LOGW(TAG, "i2s rx init: no microphone");
+        rx = NULL;
+    }
+    audio_codec_i2s_cfg_t i2s_cfg = {.port = I2S_NUM_0, .tx_handle = tx, .rx_handle = rx};
     const audio_codec_data_if_t *data_if = audio_codec_new_i2s_data(&i2s_cfg);
     audio_codec_i2c_cfg_t i2c_cfg = {
         .port = 1,   // the touch bus (board_p4.c), already set up by board_init()
@@ -204,6 +442,7 @@ void audio_init(void)
         return;
     }
     ESP_LOGI(TAG, "speaker ready");
+    if (rx) mic_init(data_if);
 }
 
 bool audio_available(void)
@@ -219,6 +458,7 @@ void audio_set_volume(int volume)
 void audio_play(sound_t s)
 {
     if (!s_dev || s <= SOUND_OFF || s >= SOUND_COUNT) return;
+    if (atomic_load(&s_rec_running)) return;   // no sounds into the recording
     xQueueReset(s_queue);   // newest wins
     xQueueSend(s_queue, &s, 0);
 }

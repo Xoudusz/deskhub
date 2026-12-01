@@ -191,6 +191,7 @@ pub fn layout_message(s: &Settings) -> Value {
     let (night_start, night_end) = night_schedule(&s.display.night).unwrap_or((-1, -1));
     json!({
         "type": "layout",
+        "voice": s.ai.voice && !s.ai.voice_url.trim().is_empty(),
         "pages": enabled_pages(s),
         "ordered": true,
         "nav": s.pages.nav.as_str(),
@@ -394,6 +395,7 @@ mod tests {
             layout_message(&s),
             json!({
                 "type": "layout",
+                "voice": false,
                 "pages": ["home", "stats", "ai", "calendar", "weather", "media", "timer", "network", "shortcuts"],
                 "ordered": true,
                 "nav": "bottom",

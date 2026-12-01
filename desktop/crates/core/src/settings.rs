@@ -218,6 +218,11 @@ pub struct Ai {
     /// Deny, e.g. "Termius.exe" (focused when running, else opened), a full path or a URL.
     /// "" = Allow / Deny on the board for permission requests.
     pub remote_open: String,
+    /// Voice input from the board's mic button.
+    pub voice: bool,
+    /// The deskhub-voice service, e.g. "http://192.168.68.107:8792" ("" = none). It uses
+    /// the server token (secrets::REMOTE_TOKEN).
+    pub voice_url: String,
 }
 
 impl Default for Ai {
@@ -229,6 +234,8 @@ impl Default for Ai {
             idle_alert_seconds: 30,
             remote_url: String::new(),
             remote_open: String::new(),
+            voice: false,
+            voice_url: String::new(),
         }
     }
 }
@@ -1131,6 +1138,7 @@ mod tests {
         assert_eq!(
             pages::layout_message(&s),
             json!({
+                "voice": false,
                 "type": "layout",
                 "pages": ["home", "stats", "ai", "calendar", "weather", "media", "printer", "timer", "games", "network", "shortcuts"],
                 "ordered": true,
@@ -1253,6 +1261,17 @@ mod tests {
     #[test]
     fn invalid_toml_is_an_error() {
         assert!(import_config_toml("[hub\nhost =").is_err());
+    }
+
+    #[test]
+    fn voice_settings_default_off_and_old_files_load() {
+        let old: Settings = serde_json::from_value(json!({"ai": {"remote_url": "http://x"}})).unwrap();
+        assert!(!old.ai.voice);
+        assert_eq!(old.ai.voice_url, "");
+        let mut s = Settings::default();
+        s.merge_patch(json!({"ai": {"voice": true, "voice_url": "http://h:8792"}}));
+        assert!(s.ai.voice);
+        assert_eq!(s.ai.voice_url, "http://h:8792");
     }
 
     #[test]

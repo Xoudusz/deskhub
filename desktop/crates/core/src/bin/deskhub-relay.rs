@@ -4,6 +4,8 @@
 //!       DESKHUB_RELAY_TOKEN  the token the app sends (at least 16 characters, required)
 //!       DESKHUB_RELAY_BIND   address to listen on (default 127.0.0.1:8791)
 //!       DESKHUB_RELAY_NAME   the server's name in alerts (default /etc/hostname)
+//!       DESKHUB_RELAY_LIVE_LIMITS  0 = don't ask Anthropic for the plan limits with the
+//!                            server's Claude Code sign-in (default on)
 //!   deskhub-relay install-hooks [--cli /usr/local/bin/deskhub-cli]
 //!       adds deskhub-cli's hooks to Claude Code's settings.json, so sessions are written
 //!       to ~/.deskhub/claude_sessions for the relay to serve, and turns on the board's
@@ -31,7 +33,11 @@ fn serve() -> Result<()> {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "server".into());
-    let cfg = relay::Config { token, host, home: home()? };
+    let live_limits = !matches!(
+        std::env::var("DESKHUB_RELAY_LIVE_LIMITS").unwrap_or_default().trim(),
+        "0" | "false" | "off" | "no"
+    );
+    let cfg = relay::Config { token, host, home: home()?, live_limits };
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()

@@ -101,7 +101,14 @@ impl Claude {
 
     /// The Claude part of the "ai" message. `home` is the user's home dir; `now` is epoch ms.
     /// `remote`: a server's hourly records, counted with this PC's (never stored here).
-    pub fn snapshot(&mut self, home: Option<&Path>, now: i64, live: Option<&Value>, remote: &[Usage]) -> Value {
+    pub fn snapshot(
+        &mut self,
+        home: Option<&Path>,
+        now: i64,
+        live: Option<&Value>,
+        remote: &[Usage],
+        remote_limits: Option<&Value>,
+    ) -> Value {
         self.scan(home, now);
         let merged;
         let usage: &[Usage] = if remote.is_empty() {
@@ -114,7 +121,7 @@ impl Claude {
             merged = all;
             &merged
         };
-        let limits = claude_limits(home, now, live);
+        let limits = claude_limits(home, now, live, remote_limits);
         let block = match current_block(usage, now) {
             Some(start) => {
                 let (tokens, messages) = usage
@@ -152,14 +159,48 @@ fn current_block(usage: &[Usage], now: i64) -> Option<i64> {
     start.filter(|s| now < s + BLOCK_MS)
 }
 
-/// Status line readings, or the live ones (ai/live.rs) when given and newer
-/// (Python ClaudeUsage._limits).
-fn claude_limits(home: Option<&Path>, now: i64, live: Option<&Value>) -> Value {
-    let limits = read_limits(home, now);
-    match live {
-        Some(l) if num(l.get("updated")) >= num(limits.get("updated")) => l.clone(),
+/// The newest of the status line readings, the live ones (ai/live.rs) and a server's
+/// (collectors/remote.rs), by `updated`. On a tie live beats the status line (Python
+/// ClaudeUsage._limits) and the status line beats the server. Server windows whose reset
+/// has passed are ignored. The server's `updated` must already be on this PC's clock
+/// (remote::limits_to_this_clock).
+pub(crate) fn claude_limits(
+    home: Option<&Path>,
+    now: i64,
+    live: Option<&Value>,
+    remote: Option<&Value>,
+) -> Value {
+    let mut limits = read_limits(home, now);
+    if let Some(l) = live {
+        if num(l.get("updated")) >= num(limits.get("updated")) {
+            limits = l.clone();
+        }
+    }
+    match remote.and_then(|r| live_windows(r, now)) {
+        Some(r) if num(r.get("updated")) > num(limits.get("updated")) => r,
         _ => limits,
     }
+}
+
+/// `v` with only its windows (`five_hour`, `seven_day`) that reset after `now` (epoch ms),
+/// plus `updated`; None when no window is left.
+fn live_windows(v: &Value, now: i64) -> Option<Value> {
+    let mut out = serde_json::Map::new();
+    for name in ["five_hour", "seven_day"] {
+        let w = v.get(name);
+        let pct = w.and_then(|w| w.get("pct")).and_then(Value::as_f64);
+        let reset = w.and_then(|w| w.get("reset")).and_then(Value::as_f64);
+        if let (Some(pct), Some(reset)) = (pct, reset) {
+            if reset * 1000.0 > now as f64 {
+                out.insert(name.into(), window(pct, reset));
+            }
+        }
+    }
+    if out.is_empty() {
+        return None;
+    }
+    out.insert("updated".into(), json!(num(v.get("updated"))));
+    Some(Value::Object(out))
 }
 
 /// Plan limits saved by the status line bridge in ~/.deskhub/claude_status.json. Windows
@@ -309,7 +350,7 @@ mod tests {
             &status.to_string(),
         );
 
-        let snap = Claude::default().snapshot(Some(home.as_path()), NOW_MS, None, &[]);
+        let snap = Claude::default().snapshot(Some(home.as_path()), NOW_MS, None, &[], None);
         let expected = json!({
             "limits": {
                 "five_hour": {"pct": 42.3, "reset": NOW_S + 3600},
@@ -336,6 +377,47 @@ mod tests {
     }
 
     #[test]
+    fn server_limits_win_only_when_newer_and_unexpired() {
+        let dir = temp_dir("claude-remote-limits");
+        write(
+            &dir.join(".deskhub").join("claude_status.json"),
+            &json!({
+                "updated": NOW_S - 100,
+                "rate_limits": {"five_hour": {"used_percentage": 10, "resets_at": NOW_S + 3600}},
+            })
+            .to_string(),
+        );
+        let home = Some(dir.as_path());
+        let remote = |updated: i64, reset: i64| {
+            json!({
+                "five_hour": {"pct": 77.0, "reset": reset},
+                "seven_day": {"pct": 5.0, "reset": NOW_S + 86400},
+                "updated": updated,
+            })
+        };
+        // Newer: the server's.
+        let r = remote(NOW_S - 10, NOW_S + 7200);
+        let got = claude_limits(home, NOW_MS, None, Some(&r));
+        assert_eq!(got["five_hour"]["pct"], 77.0);
+        assert_eq!(got["seven_day"]["pct"], 5.0);
+        // Older: the local one stays.
+        let r = remote(NOW_S - 500, NOW_S + 7200);
+        let got = claude_limits(home, NOW_MS, None, Some(&r));
+        assert_eq!(got["five_hour"]["pct"], 10.0);
+        // Newer but its 5-hour window is over: only the weekly one is used.
+        let r = remote(NOW_S - 10, NOW_S - 1);
+        let got = claude_limits(home, NOW_MS, None, Some(&r));
+        assert!(got.get("five_hour").is_none());
+        assert_eq!(got["seven_day"]["pct"], 5.0);
+        // Everything over: the local one stays. No server: unchanged.
+        let r = json!({"five_hour": {"pct": 1.0, "reset": NOW_S - 1}, "updated": NOW_S});
+        assert_eq!(claude_limits(home, NOW_MS, None, Some(&r))["five_hour"]["pct"], 10.0);
+        assert_eq!(claude_limits(home, NOW_MS, None, Some(&json!({})))["five_hour"]["pct"], 10.0);
+        assert_eq!(claude_limits(home, NOW_MS, None, None)["five_hour"]["pct"], 10.0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_servers_hours_count_with_this_pcs() {
         let dir = temp_dir("claude-remote");
         let hour = floor_hour(NOW_MS - 30 * 60 * 1000);
@@ -345,14 +427,14 @@ mod tests {
             Usage { ts: NOW_MS - 60 * 1000, model: String::new(), total: 0, output: 0, n: 0 },
         ];
         let mut c = Claude::default();
-        let snap = c.snapshot(Some(dir.as_path()), NOW_MS, None, &remote);
+        let snap = c.snapshot(Some(dir.as_path()), NOW_MS, None, &remote, None);
         assert_eq!(snap["today"], json!({"tokens": 900, "output": 90, "messages": 4}));
         assert_eq!(snap["block"]["messages"], 4);
         assert_eq!(snap["block"]["start"], hour / 1000);
         assert_eq!(snap["last_active"], NOW_S - 60);
         assert_eq!(snap["models"], json!([{"name": "Sonnet", "tokens": 900}]));
         // Not kept: the next snapshot without the server counts nothing.
-        let snap = c.snapshot(Some(dir.as_path()), NOW_MS, None, &[]);
+        let snap = c.snapshot(Some(dir.as_path()), NOW_MS, None, &[], None);
         assert_eq!(snap["today"]["messages"], 0);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -360,7 +442,7 @@ mod tests {
     #[test]
     fn no_transcripts_gives_idle_snapshot() {
         let dir = temp_dir("claude-empty");
-        let snap = Claude::default().snapshot(Some(dir.as_path()), NOW_MS, None, &[]);
+        let snap = Claude::default().snapshot(Some(dir.as_path()), NOW_MS, None, &[], None);
         assert_eq!(snap["block"], json!({"active": false}));
         assert_eq!(snap["days"], json!([0, 0, 0, 0, 0, 0, 0]));
         assert_eq!(snap["limits"], json!({}));

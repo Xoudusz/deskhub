@@ -12,6 +12,7 @@
 #include "net.h"
 #include "nvs.h"
 #include "ota.h"
+#include "voice.h"
 #include "wifi_store.h"
 
 // ---- restart ----------------------------------------------------------------
@@ -140,6 +141,12 @@ int net_saved(char (*out)[33], int max)
 void hub_server_start(void) {}
 bool hub_server_pc_online(void) { return true; }
 void hub_server_send(const char *json) { (void)json; }
+
+// ---- voice input: no microphone to record; the app previews the panel with
+// {"type":"voice",...} messages (hub_dispatch.c), which need no state machine.
+void voice_toggle(void) {}
+void voice_abort(void) {}
+void voice_poll(void) {}
 
 // ---- ota ----------------------------------------------------------------------
 void ota_register(httpd_handle_t server) { (void)server; }
