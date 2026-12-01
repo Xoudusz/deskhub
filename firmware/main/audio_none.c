@@ -6,6 +6,15 @@ void audio_init(void) {}
 bool audio_available(void) { return false; }
 void audio_set_volume(int volume) { (void)volume; }
 void audio_play(sound_t s) { (void)s; }
+void audio_play_alarm(sound_t s) { (void)s; }
+bool audio_play_pcm(const int16_t *mono16k, size_t n)
+{
+    (void)mono16k;
+    (void)n;
+    return false;
+}
+void audio_stop_clip(void) {}
+bool audio_clip_active(void) { return false; }
 
 #ifdef HUB_SIM
 bool audio_mic_available(void) { return true; }

@@ -26,7 +26,7 @@
 
 static const char *TAG = "server";
 
-#define MAX_FRAME (300 * 1024)
+#define MAX_FRAME (520 * 1024)   // "SPK1": up to 15 s of 16 kHz speech (480 KB)
 #define ONLINE_TIMEOUT_MS 5000
 #define PREAUTH_MAX 256
 

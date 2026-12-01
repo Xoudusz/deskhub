@@ -183,11 +183,12 @@ static void voice_btn_cb(lv_event_t *e)
     voice_toggle();
 }
 
-// Tap the panel to close a transcript or an error.
+// Tap the panel to close a transcript, an answer (stops its speech) or an error.
 static void voice_panel_cb(lv_event_t *e)
 {
     (void)e;
-    if (g_voice.state == VOICE_DONE || g_voice.state == VOICE_ERROR) {
+    if (g_voice.state == VOICE_DONE || g_voice.state == VOICE_ERROR || g_voice.state == VOICE_ANSWER) {
+        audio_stop_clip();
         g_voice.state = VOICE_IDLE;
         voice_ui_refresh();
     }
@@ -223,7 +224,7 @@ void voice_ui_refresh(void)
     const hub_voice_state_t st = g_voice.state;
     bool can = g_voice_enabled && audio_mic_available();
     // Offline, the header's right side says so (s_offline) and there is nobody to send to.
-    set_shown(s_v.btn, can && g_pc_online && st != VOICE_WORKING);
+    set_shown(s_v.btn, can && g_pc_online && st != VOICE_WORKING && st != VOICE_THINKING);
     set_text(s_v.btn_icon, st == VOICE_LISTENING ? ICON_STOP : ICON_MIC);
     set_shown(s_v.root, st != VOICE_IDLE);
     if (st == VOICE_IDLE) return;
@@ -236,6 +237,8 @@ void voice_ui_refresh(void)
     set_shown(s_v.body, !listening);
     const char *icon = ICON_MIC, *title = "", *body = "", *hint = "Tap to close";
     uint32_t icon_col = COL_MUTED, body_col = COL_MUTED;
+    static char buf[2 * HUB_VOICE_TEXT + 8];
+    char timer_hint[40];
     switch (st) {
     case VOICE_LISTENING:
         title = "Listening";
@@ -259,13 +262,39 @@ void voice_ui_refresh(void)
             body = "Tap the mic and speak a little closer to the board";
         }
         break;
-    default:   // VOICE_ERROR
+    case VOICE_THINKING:
+        icon = ICON_HOURGLASS_BOTTOM;
+        title = "Thinking...";
+        body = g_voice.text;
+        hint = "";
+        break;
+    case VOICE_ANSWER:
+        icon = ICON_CHECK;
+        icon_col = COL_GOOD;
+        title = g_voice.text;
+        body = g_voice.answer;
+        body_col = COL_TEXT;
+        if (g_voice.timer_s > 0) {
+            char t[16];
+            ui_fmt_duration(t, sizeof(t), g_voice.timer_s);
+            snprintf(timer_hint, sizeof(timer_hint), "Timer %s started", t);
+            hint = timer_hint;
+        }
+        break;
+    default: {   // VOICE_ERROR: the error, under the transcript when there is one
         icon = ICON_ERROR;
         icon_col = COL_BAD;
         title = "Voice input failed";
-        body = g_voice.text[0] ? g_voice.text : "Something went wrong";
+        const char *err = g_voice.answer[0] ? g_voice.answer : "Something went wrong";
+        if (g_voice.text[0]) {
+            snprintf(buf, sizeof(buf), "\"%s\"\n%s", g_voice.text, err);
+            body = buf;
+        } else {
+            body = err;
+        }
         body_col = COL_TEXT;
         break;
+    }
     }
     set_text(s_v.icon, icon);
     lv_obj_set_style_text_color(s_v.icon, lv_color_hex(icon_col), 0);
@@ -286,18 +315,33 @@ void ui_set_voice(bool enabled)
     voice_ui_refresh();
 }
 
-void ui_voice_result(hub_voice_state_t state, const char *text, int level, int elapsed_ms)
+bool ui_voice_thinking(void)
+{
+    return g_voice.state == VOICE_THINKING;
+}
+
+void ui_voice_result(hub_voice_state_t state, const char *text, const char *answer, int timer_s, int level,
+                     int elapsed_ms)
 {
 #ifndef HUB_SIM
     // The board takes an answer only while it waits for one (not after giving up).
-    if (g_voice.state != VOICE_WORKING || state == VOICE_LISTENING || state == VOICE_IDLE) return;
+    bool waiting = g_voice.state == VOICE_WORKING || g_voice.state == VOICE_THINKING;
+    if (!waiting || state == VOICE_LISTENING || state == VOICE_IDLE) return;
+    if (state == VOICE_WORKING && g_voice.state == VOICE_THINKING) return;   // never back
 #endif
-    if (state == VOICE_WORKING && g_voice.state == VOICE_WORKING) return;   // keeps its timeout
+    // A repeated WORKING or THINKING keeps its timeout.
+    if ((state == VOICE_WORKING || state == VOICE_THINKING) && state == g_voice.state) return;
     g_voice.state = state;
     g_voice.since_ms = lv_tick_get();
     g_voice.level = level;
     g_voice.elapsed_ms = elapsed_ms;
     strlcpy(g_voice.text, text ? text : "", sizeof(g_voice.text));
+    strlcpy(g_voice.answer, answer ? answer : "", sizeof(g_voice.answer));
+    g_voice.timer_s = 0;
+    if (state == VOICE_ANSWER && timer_s > 0) {
+        g_voice.timer_s = timer_s > 86400 ? 86400 : timer_s;
+        timer_start(g_voice.timer_s);
+    }
     voice_ui_refresh();
 }
 

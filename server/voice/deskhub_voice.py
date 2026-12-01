@@ -1,10 +1,13 @@
-"""deskhub voice service: short German or English PCM recording -> text.
+"""deskhub voice service: short German or English PCM recording -> text, question -> answer.
 
 Backend: faster-whisper on the CPU, or a local whisper.cpp whisper-server (GPU) when
 DESKHUB_VOICE_WHISPER_URL is set, with the CPU path as fallback.
+Answers: local Ollama chat model with timer/weather tools, spoken by Piper.
 
-LAN-only plain HTTP. POST /v1/transcribe with raw s16le 16 kHz mono PCM.
+LAN-only plain HTTP. POST /v1/transcribe with raw s16le 16 kHz mono PCM;
+POST /v1/answer with JSON {text, language, context}.
 """
+import base64
 import hmac
 import io
 import json
@@ -16,6 +19,7 @@ import threading
 import time
 import urllib.request
 import wave
+from collections import deque
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -346,6 +350,328 @@ def save_debug(dirpath, pcm: bytes, text, lang, info, total_ms=None) -> None:
     prune_debug(dirpath)
 
 
+# --- /v1/answer: local LLM answer (Ollama) + Piper speech ---
+
+ANSWER_MAX_BODY = 16 * 1024
+OLLAMA_TIMEOUT = 30
+ANSWER_DEADLINE = 40  # s for the whole /v1/answer; the app gives up after 45 s
+MIN_ROUND_SECS = 1.0  # less left: no Ollama round (502)
+MIN_TTS_SECS = 3.0    # less left: no speech (audio null)
+MEMORY_TURNS = 3
+MEMORY_TTL = 300  # s
+SHORT_WORDS = 3   # fewer words reuse the previous turn's language
+TIMER_MAX = 86400
+TTS_RATE = 16000
+TTS_MAX_SECS = 15
+WEATHER_DAYS = ("now", "today", "tomorrow")
+PIPER_VOICES = {"de": "de_DE-thorsten-medium", "en": "en_US-lessac-medium"}
+
+TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "start_timer",
+            "description": "Start a countdown timer on the desk display. Only when the user "
+                           "explicitly asks for a timer.",
+            "parameters": {
+                "type": "object",
+                "properties": {"seconds": {"type": "integer",
+                                           "description": "Timer length in seconds (1-86400)"}},
+                "required": ["seconds"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_weather",
+            "description": "Get the weather at the user's location for now, today or tomorrow.",
+            "parameters": {
+                "type": "object",
+                "properties": {"day": {"type": "string", "enum": list(WEATHER_DAYS)}},
+                "required": ["day"],
+            },
+        },
+    },
+]
+
+
+class LlmError(Exception):
+    pass
+
+
+def llm_config() -> dict:
+    return {
+        "url": os.environ.get("DESKHUB_VOICE_OLLAMA_URL", "http://127.0.0.1:11434"),
+        "model": os.environ.get("DESKHUB_VOICE_LLM", "qwen2.5:3b"),
+        "keep_alive": os.environ.get("DESKHUB_VOICE_OLLAMA_KEEP_ALIVE", "30m"),
+    }
+
+
+def build_system_prompt(lang, ctx) -> str:
+    language = "German" if lang == "de" else "English"
+    lines = [
+        "You are the voice assistant of a small desk display.",
+        f"Answer in {language}, the language of the question.",
+        "Answer in one short sentence, at most 25 words. Your answer is spoken aloud and shown on a small screen.",
+        "For weather, give only the condition and the temperatures, rounded, without percentages unless asked.",
+        "Never use markdown, lists or emoji.",
+        "Give the correct fact directly. Never state something and then correct it in the same answer.",
+        "If you are not sure about a fact, say so instead of guessing.",
+        "Only start a timer when the user explicitly asks for one.",
+        "Never invent weather: use the get_weather tool for any weather question.",
+    ]
+    if isinstance(ctx, dict):
+        for key, label in (("now", "Local date and time"), ("weekday", "Weekday"),
+                           ("city", "User's city")):
+            val = ctx.get(key)
+            if isinstance(val, (str, int, float)) and not isinstance(val, bool) and str(val).strip():
+                lines.append(f"{label}: {str(val).strip()[:80]}")
+    return "\n".join(lines)
+
+
+def tool_start_timer(args):
+    """Return (result, timer_seconds or None)."""
+    sec = args.get("seconds") if isinstance(args, dict) else None
+    if isinstance(sec, float) and sec.is_integer():
+        sec = int(sec)
+    if isinstance(sec, str) and sec.strip().isdigit():
+        sec = int(sec.strip())
+    if not isinstance(sec, int) or isinstance(sec, bool) or not 1 <= sec <= TIMER_MAX:
+        return {"error": f"seconds must be a whole number from 1 to {TIMER_MAX}"}, None
+    return {"ok": True, "seconds": sec}, sec
+
+
+def tool_get_weather(args, ctx):
+    day = args.get("day") if isinstance(args, dict) else None
+    if day not in WEATHER_DAYS:
+        return {"error": "day must be now, today or tomorrow"}
+    weather = ctx.get("weather") if isinstance(ctx, dict) else None
+    if not isinstance(weather, dict) or weather.get(day) in (None, "", {}):
+        return {"error": "no weather data"}
+    return {"day": day, "weather": weather[day]}
+
+
+def run_tool(name, args, ctx):
+    """Return (result dict, timer_seconds or None). Unknown tools give an error result."""
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except ValueError:
+            args = {}
+    if name == "start_timer":
+        return tool_start_timer(args)
+    if name == "get_weather":
+        return tool_get_weather(args, ctx), None
+    return {"error": f"unknown tool {str(name)[:40]}"}, None
+
+
+def ollama_chat(cfg, messages, tools=None, options=None, timeout=OLLAMA_TIMEOUT) -> dict:
+    """POST /api/chat (stream false); return the reply message dict. Raises LlmError."""
+    body = {
+        "model": cfg["model"],
+        "messages": messages,
+        "stream": False,
+        "keep_alive": cfg["keep_alive"],
+        "options": options or {"temperature": 0.3, "num_predict": 120, "num_ctx": 2048},
+    }
+    if tools:
+        body["tools"] = tools
+    req = urllib.request.Request(
+        cfg["url"].rstrip("/") + "/api/chat",
+        data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            raw = r.read()
+        res = json.loads(raw.decode("utf-8"), strict=False)
+    except (OSError, ValueError) as e:  # URLError/HTTPError/timeout are OSError
+        raise LlmError(type(e).__name__) from e
+    msg = res.get("message") if isinstance(res, dict) else None
+    if not isinstance(msg, dict):
+        raise LlmError("shape")
+    return msg
+
+
+def warm_llm(cfg) -> None:
+    """Load the model in the background so the first question is fast; errors ignored."""
+    def run():
+        try:
+            ollama_chat(cfg, [{"role": "user", "content": "hi"}],
+                        options={"num_predict": 1, "num_ctx": 2048}, timeout=120)
+            print("deskhub-voice: LLM warm", file=sys.stderr, flush=True)
+        except Exception as e:
+            print(f"deskhub-voice: LLM warm-up failed: {type(e).__name__}", file=sys.stderr, flush=True)
+
+    threading.Thread(target=run, daemon=True, name="llm-warm").start()
+
+
+class Memory:
+    """Last few question/answer turns, RAM only, dropped after ttl seconds."""
+
+    def __init__(self, turns=MEMORY_TURNS, ttl=MEMORY_TTL, clock=time.monotonic):
+        self.lock = threading.Lock()
+        self.turns = deque(maxlen=turns)  # (ts, question, answer, language)
+        self.ttl = ttl
+        self.clock = clock
+
+    def _prune(self):
+        cutoff = self.clock() - self.ttl
+        while self.turns and self.turns[0][0] < cutoff:
+            self.turns.popleft()
+
+    def add(self, question, answer, language):
+        with self.lock:
+            self._prune()
+            self.turns.append((self.clock(), question, answer, language))
+
+    def history(self) -> list:
+        with self.lock:
+            self._prune()
+            return [(q, a) for _ts, q, a, _l in self.turns]
+
+    def last_language(self):
+        with self.lock:
+            self._prune()
+            return self.turns[-1][3] if self.turns else None
+
+
+def resolve_language(text, lang, memory) -> str:
+    lang = lang.strip().lower() if isinstance(lang, str) and lang.strip() else "en"
+    if len(text.split()) < SHORT_WORDS:
+        prev = memory.last_language()
+        if prev:
+            return prev
+    return lang
+
+
+def round_timeout(deadline, clock) -> float:
+    """Seconds left for one Ollama round; LlmError when there is no useful budget left."""
+    if deadline is None:
+        return OLLAMA_TIMEOUT
+    left = deadline - clock()
+    if left < MIN_ROUND_SECS:
+        raise LlmError("deadline")
+    return min(left, OLLAMA_TIMEOUT)
+
+
+def answer_question(cfg, text, lang, ctx, memory, chat=ollama_chat, deadline=None,
+                    clock=time.monotonic):
+    """Return (answer, timer_seconds or None, tool names). Raises LlmError.
+
+    deadline (clock() time): each Ollama round gets only the time that is left.
+    """
+    messages = [{"role": "system", "content": build_system_prompt(lang, ctx)}]
+    for q, a in memory.history():
+        messages.append({"role": "user", "content": q})
+        messages.append({"role": "assistant", "content": a})
+    messages.append({"role": "user", "content": text})
+    msg = chat(cfg, messages, tools=TOOLS, timeout=round_timeout(deadline, clock))
+    timer = None
+    used = []
+    calls = msg.get("tool_calls")
+    if isinstance(calls, list) and calls:
+        messages.append(msg)
+        for call in calls:
+            fn = call.get("function") if isinstance(call, dict) else None
+            fn = fn if isinstance(fn, dict) else {}
+            name = fn.get("name")
+            result, t = run_tool(name, fn.get("arguments"), ctx)
+            used.append(str(name)[:40])
+            if t is not None:
+                timer = t
+            messages.append({"role": "tool", "tool_name": str(name or ""),
+                             "content": json.dumps(result, ensure_ascii=False)})
+        msg = chat(cfg, messages, timeout=round_timeout(deadline, clock))
+    content = msg.get("content")
+    answer = strip_for_tts(content) if isinstance(content, str) else ""
+    if not answer:
+        raise LlmError("empty")
+    return answer, timer, used
+
+
+MD_LINK = re.compile(r"\[([^\]]*)\]\([^)]*\)")
+MD_CHARS = re.compile(r"[*_`#>|~]+")
+EMOJI = re.compile(
+    "[\U0001F000-\U0001FAFF\U00002600-\U000027BF\U0001F1E6-\U0001F1FF"
+    "\U00002B00-\U00002BFF️‍]+"
+)
+LIST_MARK = re.compile(r"(?m)^\s*(?:[-+•]|\d+[.)])\s+")
+
+
+def strip_for_tts(text: str) -> str:
+    """Drop markdown, list markers and emoji; collapse whitespace."""
+    text = MD_LINK.sub(r"\1", text)
+    text = LIST_MARK.sub("", text)
+    text = MD_CHARS.sub("", text)
+    text = EMOJI.sub("", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def to_pcm16k(audio, rate) -> bytes:
+    """Float mono at rate -> s16le 16 kHz (numpy linear resample), clamped, capped at 15 s."""
+    audio = np.asarray(audio, dtype=np.float32).reshape(-1)
+    audio = audio[: int(TTS_MAX_SECS * rate)]
+    if len(audio) == 0:
+        return b""
+    if rate != TTS_RATE:
+        n = min(int(round(len(audio) * TTS_RATE / rate)), TTS_MAX_SECS * TTS_RATE)
+        x = np.arange(n, dtype=np.float64) * (rate / TTS_RATE)
+        audio = np.interp(x, np.arange(len(audio)), audio).astype(np.float32)
+    audio = audio[: TTS_MAX_SECS * TTS_RATE]
+    return (np.clip(audio, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
+
+
+def piper_load(path):
+    from piper import PiperVoice
+
+    return PiperVoice.load(path)
+
+
+class Tts:
+    """Piper voices per language (de -> thorsten, anything else -> lessac), loaded on first use."""
+
+    def __init__(self, voice_dir=None, loader=piper_load):
+        self.voice_dir = voice_dir or os.environ.get(
+            "DESKHUB_VOICE_PIPER_DIR", "/var/lib/deskhub-voice/piper")
+        self.loader = loader
+        self.voices = {}
+        self.lock = threading.Lock()
+
+    @staticmethod
+    def voice_name(lang) -> str:
+        return PIPER_VOICES["de"] if lang == "de" else PIPER_VOICES["en"]
+
+    def synthesize(self, text, lang):
+        """Return (float32 mono audio, sample rate)."""
+        name = self.voice_name(lang)
+        with self.lock:
+            voice = self.voices.get(name)
+            if voice is None:
+                voice = self.loader(os.path.join(self.voice_dir, name + ".onnx"))
+                self.voices[name] = voice
+            chunks = list(voice.synthesize(text))
+        if not chunks:
+            return np.zeros(0, dtype=np.float32), TTS_RATE
+        audio = np.concatenate([np.asarray(c.audio_float_array, dtype=np.float32) for c in chunks])
+        return audio, int(chunks[0].sample_rate)
+
+
+def speak(tts, text, lang):
+    """Return base64 s16le 16 kHz PCM, or None on any TTS failure (logged by type only)."""
+    if tts is None:
+        return None
+    try:
+        audio, rate = tts.synthesize(text, lang)
+        pcm = to_pcm16k(audio, rate)
+        return base64.b64encode(pcm).decode("ascii") if pcm else None
+    except Exception as e:
+        print(f"voice: tts failed: {type(e).__name__}", file=sys.stderr, flush=True)
+        return None
+
+
 def load_model(langs):
     """Return (model, detector); detector is None unless several languages are allowed."""
     from faster_whisper import WhisperModel
@@ -371,12 +697,21 @@ def load_model(langs):
 
 
 def make_server(bind, token, model, detector=None, langs=None, debug_dir=None,
-                whisper_url=None, cpu_loader=None) -> ThreadingHTTPServer:
+                whisper_url=None, cpu_loader=None, answers=True, llm=None, tts=None,
+                memory=None, chat=ollama_chat, clock=time.monotonic) -> ThreadingHTTPServer:
     """whisper_url set: GPU backend first; the CPU models (model/detector, or cpu_loader(langs)
     when model is None) are only used, and then loaded, on a GPU failure.
+
+    answers: serve /v1/answer with the Ollama settings llm (default from env), tts (default
+    Piper from env) and memory (default a fresh Memory, shared by all requests). Each answer
+    must finish within ANSWER_DEADLINE seconds of clock().
     """
     langs = langs or ["de"]
     lock = threading.Lock()
+    answer_lock = threading.Lock()
+    llm = llm or llm_config()
+    tts = tts if tts is not None else Tts()
+    memory = memory if memory is not None else Memory()
     cpu = {"model": model, "detector": detector}
 
     def run(audio, info):
@@ -447,34 +782,101 @@ def make_server(bind, token, model, detector=None, langs=None, debug_dir=None,
                 self._log(n or 0, t0)
 
         def _post(self):
-            if self.path != "/v1/transcribe":
-                self._send(404, {"error": "not found"}, close=True)
-                return 0
+            if self.path == "/v1/transcribe":
+                return self._transcribe()
+            if self.path == "/v1/answer" and answers:
+                return self._answer()
+            self._send(404, {"error": "not found"}, close=True)
+            return 0
+
+        def _read_body(self, max_body):
+            """Auth + Content-Length + body. Return (data, nbytes); data is None after an
+            error reply was sent."""
             if not check_auth(self.headers.get("Authorization"), token):
                 self._send(401, {"error": "unauthorized"}, close=True)
-                return 0
+                return None, 0
             cl = self.headers.get("Content-Length")
             if cl is None:
                 self._send(411, {"error": "length required"})
-                return 0
+                return None, 0
             try:
                 n = int(cl)
                 if n < 0:
                     raise ValueError
             except ValueError:
                 self._send(400, {"error": "bad content-length"})
-                return 0
-            if n > MAX_BODY:
+                return None, 0
+            if n > max_body:
                 self._send(413, {"error": "too large"})
-                return 0
+                return None, 0
             try:
                 data = self.rfile.read(n)
             except OSError:
                 self._send(400, {"error": "read failed"})
-                return 0
+                return None, 0
             if len(data) != n:
                 self._send(400, {"error": "short body"})
-                return len(data)
+                return None, len(data)
+            return data, n
+
+        def _answer(self):
+            data, n = self._read_body(ANSWER_MAX_BODY)
+            if data is None:
+                return n
+            try:
+                req = json.loads(data.decode("utf-8"))
+            except ValueError:
+                self._send(400, {"error": "bad json"})
+                return n
+            text = req.get("text") if isinstance(req, dict) else None
+            if not isinstance(text, str) or not text.strip():
+                self._send(400, {"error": "text required"})
+                return n
+            ctx = req.get("context")
+            ctx = ctx if isinstance(ctx, dict) else None
+            if not answer_lock.acquire(blocking=False):
+                self._send(503, {"error": "busy"})
+                return n
+            try:
+                t0 = time.monotonic()
+                deadline = clock() + ANSWER_DEADLINE
+                text = text.strip()
+                lang = resolve_language(text, req.get("language"), memory)
+                try:
+                    answer, timer, used = answer_question(llm, text, lang, ctx, memory, chat,
+                                                          deadline, clock)
+                except LlmError as e:
+                    print(f"voice: llm failed: {e}", file=sys.stderr, flush=True)
+                    self._send(502, {"error": "llm unavailable"})
+                    return n
+                t1 = time.monotonic()
+                memory.add(text, answer, lang)
+                if deadline - clock() >= MIN_TTS_SECS:
+                    audio = speak(tts, answer, lang)
+                else:
+                    audio = None
+                    print("voice: tts skipped: deadline", file=sys.stderr, flush=True)
+                t2 = time.monotonic()
+                print(
+                    f"voice: answer language={lang} tools={','.join(used) or '-'} "
+                    f"timer={'yes' if timer else 'no'} audio={'yes' if audio else 'no'} "
+                    f"llm_ms={int((t1 - t0) * 1000)} tts_ms={int((t2 - t1) * 1000)}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                self._send(200, {"answer": answer, "language": lang, "timer_seconds": timer,
+                                 "audio_b64": audio})
+            except Exception as e:
+                print(f"voice: answer failed: {type(e).__name__}", file=sys.stderr, flush=True)
+                self._send(500, {"error": "answer failed"})
+            finally:
+                answer_lock.release()
+            return n
+
+        def _transcribe(self):
+            data, n = self._read_body(MAX_BODY)
+            if data is None:
+                return n
             if n < MIN_BODY:
                 self._send(200, {"text": ""})
                 return n
@@ -504,6 +906,8 @@ def make_server(bind, token, model, detector=None, langs=None, debug_dir=None,
     srv = ThreadingHTTPServer(bind, Handler)
     srv.daemon_threads = True
     srv.busy_lock = lock
+    srv.answer_lock = answer_lock
+    srv.memory = memory
     srv.langs = langs
     return srv
 
@@ -539,8 +943,13 @@ def main() -> int:
         model, detector = load_model(langs)
         print(f"deskhub-voice: backend CPU faster-whisper "
               f"{os.environ.get('DESKHUB_VOICE_MODEL', 'small')}", file=sys.stderr, flush=True)
+    answers = os.environ.get("DESKHUB_VOICE_ANSWERS", "1").strip() != "0"
+    llm = llm_config()
     srv = make_server((host or "0.0.0.0", int(port)), token, model, detector, langs, debug_dir,
-                      whisper_url)
+                      whisper_url, answers=answers, llm=llm)
+    if answers:
+        print(f"deskhub-voice: answers ON: {llm['model']} at {llm['url']}", file=sys.stderr, flush=True)
+        warm_llm(llm)
     if debug_dir:
         print(f"deskhub-voice: debug saving ON: {debug_dir} (audio+text kept 24 h)",
               file=sys.stderr, flush=True)

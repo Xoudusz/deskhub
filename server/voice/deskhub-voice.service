@@ -1,7 +1,7 @@
 [Unit]
-Description=deskhub voice service (German speech to text)
+Description=deskhub voice service (speech to text, local answers)
 Wants=network-online.target
-After=network-online.target
+After=network-online.target ollama.service
 
 [Service]
 # Create the user once: useradd --system --no-create-home --shell /usr/sbin/nologin deskhub-voice

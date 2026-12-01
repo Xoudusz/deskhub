@@ -6,7 +6,8 @@
 
 // Mic button: start a recording, or stop one and send it. Never blocks.
 void voice_toggle(void);
-// Drop a recording in progress (page left, screen dark, PC gone). Other states stay.
+// Drop a recording in progress or a pending answer, and stop a spoken one (page left,
+// screen dark, PC gone). A shown transcript, answer or error stays.
 void voice_abort(void);
 // Every 100 ms from the AI page's timer: level, elapsed time, sending, timeouts.
 void voice_poll(void);

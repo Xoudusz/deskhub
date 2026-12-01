@@ -99,6 +99,16 @@ static void start(void)
     lv_timer_resume(s_tick);
 }
 
+void timer_start(int seconds)
+{
+    if (!s_tick) return;   // page not built
+    seconds = seconds < 1 ? 1 : seconds > 86400 ? 86400 : seconds;
+    lv_obj_add_flag(s_done, LV_OBJ_FLAG_HIDDEN);   // a finished timer's card goes too
+    s_total = s_left = seconds;
+    start();   // replaces a running or paused timer
+    refresh();
+}
+
 static void go_cb(lv_event_t *e)
 {
     (void)e;

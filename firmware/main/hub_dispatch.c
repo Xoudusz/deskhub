@@ -611,31 +611,45 @@ static void on_alert(const cJSON *m)
 }
 
 // Voice input, the app's answer to a recording: {"type":"voice","state":"working"},
-// {"type":"voice","state":"done","text":"..."} ("" = nothing heard) or
-// {"type":"voice","state":"error","error":"..."}. "listening" with "level" (0-100) and
-// "elapsed_ms" previews the recording screen in the simulator; the board ignores it.
+// {"type":"voice","state":"done","text":"..."} ("" = nothing heard),
+// {"type":"voice","state":"thinking","text":transcript},
+// {"type":"voice","state":"answer","text":transcript,"answer":"...","timer":300 (optional)} or
+// {"type":"voice","state":"error","error":"...","text":transcript (optional)}. "listening" with
+// "level" (0-100) and "elapsed_ms" previews the recording screen in the simulator; the board
+// ignores it.
 static void on_voice(const cJSON *m)
 {
-    static char text[HUB_VOICE_TEXT];
+    static char text[HUB_VOICE_TEXT], answer[HUB_VOICE_TEXT];
     char state[12];
     copy_str(state, sizeof(state), m, "state");
     hub_voice_state_t st;
-    text[0] = 0;
+    text[0] = answer[0] = 0;
+    int timer_s = 0;
     if (!strcmp(state, "working")) {
         st = VOICE_WORKING;
     } else if (!strcmp(state, "done")) {
         st = VOICE_DONE;
         copy_str(text, sizeof(text), m, "text");
+    } else if (!strcmp(state, "thinking")) {
+        st = VOICE_THINKING;
+        copy_str(text, sizeof(text), m, "text");
+    } else if (!strcmp(state, "answer")) {
+        st = VOICE_ANSWER;
+        copy_str(text, sizeof(text), m, "text");
+        copy_str(answer, sizeof(answer), m, "answer");
+        double t = get_num(m, "timer", 0);
+        timer_s = t < 0 ? 0 : t > 86400 ? 86400 : (int)t;
     } else if (!strcmp(state, "error")) {
         st = VOICE_ERROR;
-        copy_str(text, sizeof(text), m, "error");
+        copy_str(text, sizeof(text), m, "text");
+        copy_str(answer, sizeof(answer), m, "error");
     } else if (!strcmp(state, "listening")) {
         st = VOICE_LISTENING;
     } else {
         return;
     }
     display_lock();
-    ui_voice_result(st, text, (int)get_num(m, "level", 0), (int)get_num(m, "elapsed_ms", 0));
+    ui_voice_result(st, text, answer, timer_s, (int)get_num(m, "level", 0), (int)get_num(m, "elapsed_ms", 0));
     display_unlock();
 }
 
@@ -699,9 +713,34 @@ static bool on_steam_art(const uint8_t *buf, size_t len)
     return true;
 }
 
+// Spoken answer: "SPK1" | u32 n_samples | n * s16le mono 16 kHz (up to 15 s). It comes just
+// before the "answer" message; audio.c plays it on its own task.
+#define SPK_MAX_SAMPLES 240000
+static bool on_speech(const uint8_t *buf, size_t len)
+{
+    if (len < 8) return false;
+    uint32_t n = buf[4] | buf[5] << 8 | buf[6] << 16 | (uint32_t)buf[7] << 24;
+    if (n == 0 || n > SPK_MAX_SAMPLES || len != 8 + (size_t)n * 2) {
+        ESP_LOGW(TAG, "bad speech frame: %u samples, len %u", (unsigned)n, (unsigned)len);
+        return false;
+    }
+    // Only while the panel waits for this answer (not after the page was left or it gave up).
+    // Under the display lock, so voice_abort() can't run between the check and the start:
+    // it stops what started, or the state is no longer THINKING.
+    display_lock();
+    bool wanted = ui_voice_thinking();
+    // The frame buffer is 4-byte aligned, so the samples at +8 are aligned too.
+    bool played = wanted && audio_play_pcm((const int16_t *)(buf + 8), n);
+    display_unlock();
+    if (!wanted) ESP_LOGI(TAG, "speech dropped: no answer awaited");
+    else if (!played) ESP_LOGW(TAG, "speech not played");
+    return true;
+}
+
 bool hub_dispatch_binary(const uint8_t *buf, size_t len)
 {
     if (len >= 4 && memcmp(buf, "STM1", 4) == 0) return on_steam_art(buf, len);
+    if (len >= 4 && memcmp(buf, "SPK1", 4) == 0) return on_speech(buf, len);
     // "ARS1": the Plex poster, same layout as the PC's "ART1" cover.
     bool server = len >= 4 && memcmp(buf, "ARS1", 4) == 0;
     if (len < 12 || (!server && memcmp(buf, ART_MAGIC, 4) != 0)) return false;

@@ -23,6 +23,9 @@ pub fn parse_voice(frame: &[u8]) -> Option<Incoming> {
     Some(Incoming::Voice(std::sync::Arc::new(pcm.to_vec())))
 }
 
+/// Largest voice_context message accepted.
+const MAX_VOICE_CONTEXT: usize = 4096;
+
 /// A message from the board, parsed. Anything unknown or malformed is `Other`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Incoming {
@@ -52,6 +55,9 @@ pub enum Incoming {
     },
     /// A recorded utterance: a VOC1 frame with the magic stripped (s16le 16 kHz mono PCM).
     Voice(std::sync::Arc<Vec<u8>>),
+    /// What the board knows (time, city, weather) for the next spoken question: the whole
+    /// `voice_context` object.
+    VoiceContext(Value),
     Other(Value),
 }
 
@@ -86,6 +92,12 @@ fn parse(v: &Value) -> Option<Incoming> {
         "shortcut" => Incoming::Shortcut {
             id: v.get("id")?.as_i64()?,
         },
+        "voice_context" => {
+            if !v.is_object() || v.to_string().len() > MAX_VOICE_CONTEXT {
+                return None;
+            }
+            Incoming::VoiceContext(v.clone())
+        }
         _ => return None,
     })
 }
@@ -199,6 +211,21 @@ mod tests {
             parse_str(r#"{"type":"shortcut","id":3}"#),
             Incoming::Shortcut { id: 3 }
         );
+    }
+
+    #[test]
+    fn voice_context_object_ok_and_limits() {
+        assert_eq!(
+            parse_str(r#"{"type":"voice_context","city":"Wien","h":14}"#),
+            Incoming::VoiceContext(json!({"type":"voice_context","city":"Wien","h":14}))
+        );
+        let big = json!({"type": "voice_context", "x": "a".repeat(MAX_VOICE_CONTEXT)});
+        assert!(matches!(Incoming::from_value(big), Incoming::Other(_)));
+        let mut v = json!({"type": "voice_context"});
+        let pad = MAX_VOICE_CONTEXT - v.to_string().len() - r#","x":"""#.len();
+        v["x"] = json!("a".repeat(pad));
+        assert_eq!(v.to_string().len(), MAX_VOICE_CONTEXT);
+        assert!(matches!(Incoming::from_value(v), Incoming::VoiceContext(_)));
     }
 
     #[test]
