@@ -1,4 +1,4 @@
-"""deskhub voice service: short German PCM recording -> text (faster-whisper, CPU).
+"""deskhub voice service: short German or English PCM recording -> text (faster-whisper, CPU).
 
 LAN-only plain HTTP. POST /v1/transcribe with raw s16le 16 kHz mono PCM.
 """
@@ -62,18 +62,56 @@ def load_token() -> str:
     return env.get("DESKHUB_RELAY_TOKEN", "")
 
 
-def transcribe(model, audio) -> str:
+def parse_langs(raw) -> list:
+    langs = [x.strip().lower() for x in (raw or "").split(",")]
+    langs = [x for x in langs if x]
+    return langs or ["de"]
+
+
+def get_langs() -> list:
+    return parse_langs(os.environ.get("DESKHUB_VOICE_LANGS", "de,en"))
+
+
+def pick_language(all_probs, langs) -> str:
+    best, best_p = langs[0], None
+    for lang, prob in all_probs or []:
+        if lang in langs and (best_p is None or prob > best_p):
+            best, best_p = lang, prob
+    return best
+
+
+def transcribe(model, audio, langs=None, detector=None):
+    """Return (text, language). With several langs a small detector model picks one."""
+    langs = langs or ["de"]
+    t0 = time.monotonic()
+    if len(langs) == 1 or detector is None:
+        picked = langs[0]
+    else:
+        try:
+            _l, _p, all_probs = detector.detect_language(audio, vad_filter=True)
+            picked = pick_language(all_probs, langs)
+        except Exception:
+            picked = langs[0]
+    t1 = time.monotonic()
     segments, _info = model.transcribe(
         audio,
-        language="de",
+        language=picked,
         vad_filter=True,
         beam_size=1,
         condition_on_previous_text=False,
     )
-    return " ".join(s.text.strip() for s in segments).strip()
+    text = " ".join(s.text.strip() for s in segments).strip()
+    print(
+        f"voice: language={picked} detect_ms={int((t1 - t0) * 1000)} "
+        f"ms={int((time.monotonic() - t0) * 1000)}",
+        file=sys.stderr,
+        flush=True,
+    )
+    return text, picked
 
 
-def load_model():
+def load_model(langs):
+    """Return (model, detector); detector is None unless several languages are allowed."""
     from faster_whisper import WhisperModel
 
     model = WhisperModel(
@@ -81,11 +119,23 @@ def load_model():
         device="cpu",
         compute_type="int8",
     )
-    transcribe(model, np.zeros(16000, dtype=np.float32))
-    return model
+    detector = None
+    if len(langs) > 1:
+        detector = WhisperModel(
+            os.environ.get("DESKHUB_VOICE_DETECT_MODEL", "tiny"),
+            device="cpu",
+            compute_type="int8",
+        )
+        try:
+            detector.detect_language(np.zeros(16000, dtype=np.float32))
+        except Exception:
+            pass
+    transcribe(model, np.zeros(16000, dtype=np.float32), langs, detector)
+    return model, detector
 
 
-def make_server(bind, token, model) -> ThreadingHTTPServer:
+def make_server(bind, token, model, detector=None, langs=None) -> ThreadingHTTPServer:
+    langs = langs or ["de"]
     lock = threading.Lock()
 
     class Handler(BaseHTTPRequestHandler):
@@ -172,8 +222,8 @@ def make_server(bind, token, model) -> ThreadingHTTPServer:
                 self._send(503, {"error": "busy"})
                 return n
             try:
-                text = transcribe(model, pcm_to_float32(data))
-                self._send(200, {"text": text})
+                text, lang = transcribe(model, pcm_to_float32(data), langs, detector)
+                self._send(200, {"text": text, "language": lang})
             except Exception:
                 self._send(500, {"error": "transcription failed"})
             finally:
@@ -183,6 +233,7 @@ def make_server(bind, token, model) -> ThreadingHTTPServer:
     srv = ThreadingHTTPServer(bind, Handler)
     srv.daemon_threads = True
     srv.busy_lock = lock
+    srv.langs = langs
     return srv
 
 
@@ -193,8 +244,18 @@ def main() -> int:
         return 2
     bind = os.environ.get("DESKHUB_VOICE_BIND", "0.0.0.0:8792")
     host, _, port = bind.rpartition(":")
-    model = load_model()
-    srv = make_server((host or "0.0.0.0", int(port)), token, model)
+    langs = get_langs()
+    from faster_whisper.tokenizer import _LANGUAGE_CODES
+
+    bad = [x for x in langs if x not in _LANGUAGE_CODES]
+    if bad:
+        print(
+            f"deskhub-voice: unknown DESKHUB_VOICE_LANGS code(s): {', '.join(bad)}",
+            file=sys.stderr,
+        )
+        return 2
+    model, detector = load_model(langs)
+    srv = make_server((host or "0.0.0.0", int(port)), token, model, detector, langs)
     print(f"deskhub-voice: listening on {bind}", file=sys.stderr, flush=True)
     try:
         srv.serve_forever()

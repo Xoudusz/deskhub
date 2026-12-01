@@ -51,12 +51,83 @@ class Seg:
 class FakeModel:
     def transcribe(self, audio, **kw):
         assert isinstance(audio, np.ndarray) and audio.dtype == np.float32
+        assert kw["language"] is not None
         return iter([Seg(" Grüße "), Seg("öffne Äpfel ")]), None
 
 
+class FakeDetector:
+    probs = [("de", 0.2), ("en", 0.7), ("nl", 0.1)]
+    calls = 0
+
+    def detect_language(self, audio=None, vad_filter=False, **kw):
+        type(self).calls += 1
+        return "en", 0.7, self.probs
+
+
+def test_pick_language():
+    assert dv.pick_language([("de", 0.2), ("en", 0.7)], ["de", "en"]) == "en"
+    assert dv.pick_language([("de", 0.8), ("en", 0.1)], ["de", "en"]) == "de"
+    assert dv.pick_language([("nl", 0.9), ("en", 0.05), ("de", 0.03)], ["de", "en"]) == "en"
+    assert dv.pick_language([("nl", 0.9)], ["de", "en"]) == "de"
+    assert dv.pick_language([], ["en", "de"]) == "en"
+
+
+def test_parse_langs(monkeypatch):
+    assert dv.parse_langs(" DE , en,,") == ["de", "en"]
+    assert dv.parse_langs("") == ["de"]
+    assert dv.parse_langs(None) == ["de"]
+    monkeypatch.delenv("DESKHUB_VOICE_LANGS", raising=False)
+    assert dv.get_langs() == ["de", "en"]
+    monkeypatch.setenv("DESKHUB_VOICE_LANGS", "en")
+    assert dv.get_langs() == ["en"]
+
+
+def test_single_lang_never_touches_detector():
+    class M(FakeModel):
+        def transcribe(self, audio, **kw):
+            assert kw["language"] == "en"
+            return iter([Seg("hi")]), None
+
+    class D:
+        def detect_language(self, *a, **kw):
+            raise AssertionError("must not be called")
+
+    assert dv.transcribe(M(), np.zeros(10, dtype=np.float32), ["en"], D()) == ("hi", "en")
+
+
+def test_detector_picks_language():
+    seen = []
+
+    class M(FakeModel):
+        def transcribe(self, audio, **kw):
+            seen.append(kw["language"])
+            return iter([Seg("x")]), None
+
+    assert dv.transcribe(M(), np.zeros(10, dtype=np.float32), ["de", "en"], FakeDetector()) == ("x", "en")
+    assert seen == ["en"]
+
+
+def test_detector_disallowed_top_language():
+    class D(FakeDetector):
+        probs = [("nl", 0.9), ("de", 0.06), ("en", 0.04)]
+
+    _, lang = dv.transcribe(FakeModel(), np.zeros(10, dtype=np.float32), ["de", "en"], D())
+    assert lang == "de"
+
+
+def test_detect_failure_falls_back():
+    class D:
+        def detect_language(self, *a, **kw):
+            raise RuntimeError("boom")
+
+    _, lang = dv.transcribe(FakeModel(), np.zeros(10, dtype=np.float32), ["de", "en"], D())
+    assert lang == "de"
+
+
 @pytest.fixture
-def server():
-    srv = dv.make_server(("127.0.0.1", 0), TOKEN, FakeModel())
+def server(monkeypatch):
+    monkeypatch.delenv("DESKHUB_VOICE_LANGS", raising=False)
+    srv = dv.make_server(("127.0.0.1", 0), TOKEN, FakeModel(), FakeDetector(), ["de", "en"])
     t = threading.Thread(target=srv.serve_forever, daemon=True)
     t.start()
     yield srv
@@ -153,7 +224,7 @@ def test_short_body(server):
 
 def test_text_umlauts(server):
     code, body = post(server, body=b"\0" * 6400)
-    assert code == 200 and body == {"text": "Grüße öffne Äpfel"}
+    assert code == 200 and body == {"text": "Grüße öffne Äpfel", "language": "en"}
 
 
 def test_busy(server):
