@@ -550,6 +550,9 @@ void audio_set_volume(int volume)
 // Every queue reset and send happens under s_clip_mx, together with the clip state it
 // depends on: a sound can't reset the queue between a clip being marked active and its
 // MSG_CLIP being queued, so an active clip always has its message waiting or playing.
+// The one exception is the xQueueReset in audio_rec_start(). It is safe: s_rec_running is
+// set before it, audio_play_clip() re-checks s_rec_running under the lock, and
+// audio_stop_clip() runs after the reset.
 static void queue_msg_locked(int msg)
 {
     xQueueReset(s_queue);   // newest wins
@@ -587,26 +590,37 @@ void audio_play_alarm(sound_t s)
     free(old);
 }
 
-bool audio_play_pcm(const int16_t *mono16k, size_t n)
+// Copies a spoken answer into PSRAM. Takes no lock, so callers copy before taking display_lock.
+int16_t *audio_clip_copy(const int16_t *mono16k, size_t n)
 {
-    if (!s_dev || !mono16k || n == 0 || atomic_load(&s_rec_running)) return false;
+    if (!mono16k || n == 0) return NULL;
     int16_t *copy = heap_caps_malloc(n * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!copy) {
         ESP_LOGE(TAG, "no memory for a spoken answer");
-        return false;
+        return NULL;
     }
     memcpy(copy, mono16k, n * sizeof(int16_t));
+    return copy;
+}
+
+// Plays a copy from audio_clip_copy. Takes ownership: owned is freed on every refusal.
+bool audio_play_clip(int16_t *owned, size_t n)
+{
+    if (!owned || n == 0 || !s_dev || atomic_load(&s_rec_running)) {
+        free(owned);
+        return false;
+    }
     xSemaphoreTake(s_clip_mx, portMAX_DELAY);
     // Checked again under the lock: audio_rec_start() sets s_rec_running, resets the queue,
     // then clears the clip under this lock, so a clip either sees the recording here or is
     // cleared after it.
     if (atomic_load(&s_rec_running)) {
         xSemaphoreGive(s_clip_mx);
-        free(copy);
+        free(owned);
         return false;
     }
     int16_t *old = s_clip;
-    s_clip = copy;
+    s_clip = owned;
     s_clip_len = n;
     s_clip_gen++;
     atomic_store(&s_clip_active, true);
@@ -615,6 +629,13 @@ bool audio_play_pcm(const int16_t *mono16k, size_t n)
     free(old);
     ESP_LOGI(TAG, "speaking %u ms", (unsigned)(n * 1000 / RATE));
     return true;
+}
+
+bool audio_play_pcm(const int16_t *mono16k, size_t n)
+{
+    if (!s_dev || atomic_load(&s_rec_running)) return false;
+    int16_t *copy = audio_clip_copy(mono16k, n);
+    return copy && audio_play_clip(copy, n);
 }
 
 void audio_stop_clip(void)

@@ -29,6 +29,10 @@ void audio_play_alarm(sound_t s);
 // clip replaces one still playing) and played on the audio task at the sound volume.
 // Returns at once; false while recording, without a speaker or without memory.
 bool audio_play_pcm(const int16_t *mono16k, size_t n);
+// Copies PCM into PSRAM without a lock; NULL on bad args or no memory.
+int16_t *audio_clip_copy(const int16_t *mono16k, size_t n);
+// Plays a copy from audio_clip_copy and takes ownership; frees it on every refusal.
+bool audio_play_clip(int16_t *owned, size_t n);
 // Stops the clip and frees it. Safe when none plays.
 void audio_stop_clip(void);
 // A clip is queued or playing.
