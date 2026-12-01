@@ -5,14 +5,16 @@
 //! GET /v1/sessions    -> {now, host, sessions: {id: {state, message, project, updated}}}
 //! GET /v1/usage?rev=N -> {rev, unchanged: true} when N is current, else
 //!                        {rev, hours: [[hour_s, model, total, output, n]], last_active}
+//! GET /v1/limits      -> the server's plan limits {five_hour: {pct, reset}, seven_day, updated},
+//!                        or {}: the status line file, or a live poll with the server's own
+//!                        Claude Code sign-in (DESKHUB_RELAY_LIVE_LIMITS=0 turns that off).
 //! POST /v1/decide?id=&request=&behavior=allow|deny -> the board's answer to a pending
 //!                        permission request: written to ~/.deskhub/claude_decisions/<id>.json
 //!                        for the waiting deskhub-cli hook. 409 unless that request is pending.
 //!
 //! Plain HTTP for the LAN with a Bearer token (compared in constant time). Minimal
 //! HTTP/1.1: one GET per connection, headers capped at MAX_HEAD, IO_TIMEOUT per read and
-//! write, at most MAX_CONNS connections at once. Never reads claude_status.json: the limits
-//! come from the PC (same account). Paths, process ids and working folders are not sent.
+//! write, at most MAX_CONNS connections at once. Paths, process ids and working folders are not sent.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -25,7 +27,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 
-use crate::collectors::ai::{Claude, Usage};
+use crate::collectors::ai::{claude_limits, Claude, LivePoll, Usage};
 use crate::collectors::alerts::{load_sessions, parse_session, sanitize_id};
 
 const MAX_HEAD: usize = 8 * 1024;
@@ -35,6 +37,10 @@ const MAX_CONNS: usize = 8;
 const SCAN_EVERY: Duration = Duration::from_secs(10);
 /// Shorter tokens are refused at start.
 pub const MIN_TOKEN: usize = 16;
+/// The live limits poller is ticked this often (it rate-limits itself).
+const LIVE_EVERY: Duration = Duration::from_secs(15);
+/// A session updated within this counts as Claude Code in use (live poll every minute).
+const ACTIVE_MS: f64 = 5.0 * 60.0 * 1000.0;
 
 pub struct Config {
     /// The Bearer token the app sends (Settings > AI).
@@ -43,6 +49,8 @@ pub struct Config {
     pub host: String,
     /// The home folder of the user running Claude Code (.claude and .deskhub in it).
     pub home: PathBuf,
+    /// Ask Anthropic for the plan limits with the server's Claude Code sign-in.
+    pub live_limits: bool,
 }
 
 /// One hour of one model: (hour start in epoch seconds, model, total, output, messages).
@@ -58,6 +66,8 @@ struct UsageState {
 struct Shared {
     cfg: Config,
     usage: Mutex<UsageState>,
+    /// Latest live plan limits (ai/live.rs), if the poll is on and has one.
+    live: Mutex<Option<Value>>,
 }
 
 /// Sums transcript records per hour and model. Also returns the last record's time (s).
@@ -171,6 +181,21 @@ fn usage_body(shared: &Shared, query: &str) -> Value {
     json!({"rev": st.rev, "hours": hours, "last_active": st.last_active})
 }
 
+/// The server's limits: the newest of the status line file and the live poll, or `{}`.
+fn limits_body(shared: &Shared) -> Value {
+    let live = shared.live.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    claude_limits(Some(&shared.cfg.home), now_ms(), live.as_ref(), None)
+}
+
+/// Whether a session changed in the last ACTIVE_MS (Claude Code is in use).
+fn any_active(shared: &Shared) -> bool {
+    let now = now_ms() as f64 / 1000.0;
+    let root = shared.cfg.home.join(".deskhub").join("claude_sessions");
+    load_sessions(&root, now)
+        .values()
+        .any(|s| (now - s.updated) * 1000.0 < ACTIVE_MS)
+}
+
 fn param<'a>(query: &'a str, key: &str) -> &'a str {
     query
         .split('&')
@@ -257,6 +282,13 @@ async fn respond(head: &str, shared: &Arc<Shared>) -> (&'static str, Value) {
                 Err(_) => ("500 Internal Server Error", json!({"error": "sessions"})),
             }
         }
+        "/v1/limits" => {
+            let s = shared.clone();
+            match tokio::task::spawn_blocking(move || limits_body(&s)).await {
+                Ok(v) => ("200 OK", v),
+                Err(_) => ("500 Internal Server Error", json!({"error": "limits"})),
+            }
+        }
         "/v1/usage" => ("200 OK", usage_body(shared, query)),
         _ => ("404 Not Found", json!({"error": "not found"})),
     }
@@ -314,6 +346,7 @@ pub async fn run_on(listener: TcpListener, cfg: Config) -> Result<()> {
     let shared = Arc::new(Shared {
         cfg,
         usage: Mutex::new(UsageState::default()),
+        live: Mutex::new(None),
     });
     let mut claude = refresh(&shared, Claude::default()).await;
     let bg = shared.clone();
@@ -323,6 +356,21 @@ pub async fn run_on(listener: TcpListener, cfg: Config) -> Result<()> {
             claude = refresh(&bg, claude).await;
         }
     });
+    if shared.cfg.live_limits {
+        let bg = shared.clone();
+        tokio::spawn(async move {
+            let mut poll = LivePoll::default();
+            loop {
+                let s = bg.clone();
+                let active = tokio::task::spawn_blocking(move || any_active(&s))
+                    .await
+                    .unwrap_or(false);
+                let value = poll.tick(Some(bg.cfg.home.clone()), now_ms(), active).await;
+                *bg.live.lock().unwrap_or_else(|e| e.into_inner()) = value;
+                tokio::time::sleep(LIVE_EVERY).await;
+            }
+        });
+    }
     serve(listener, shared).await
 }
 
@@ -408,7 +456,7 @@ mod tests {
         .unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let cfg = Config { token: TOKEN.into(), host: "vibecode".into(), home: home.clone() };
+        let cfg = Config { token: TOKEN.into(), host: "vibecode".into(), home: home.clone(), live_limits: false };
         tokio::spawn(run_on(listener, cfg));
 
         let (status, _) = get(addr, "/v1/sessions", "wrong-token-wrong-token").await;
@@ -447,6 +495,26 @@ mod tests {
             assert_eq!(fs::metadata(&decided).unwrap().permissions().mode() & 0o777, 0o600);
         }
 
+        // Limits: auth, `{}` without data, then the status line file.
+        let (status, _) = get(addr, "/v1/limits", "wrong-token-wrong-token").await;
+        assert!(status.contains("401"), "{status}");
+        let (status, v) = get(addr, "/v1/limits", TOKEN).await;
+        assert!(status.contains("200"), "{status}");
+        assert_eq!(v, json!({}));
+        fs::write(
+            home.join(".deskhub/claude_status.json"),
+            json!({"updated": now as i64, "rate_limits": {
+                "five_hour": {"used_percentage": 12.5, "resets_at": now as i64 + 3600},
+                "seven_day": {"used_percentage": 3, "resets_at": now as i64 - 5}}})
+            .to_string(),
+        )
+        .unwrap();
+        let (_, v) = get(addr, "/v1/limits", TOKEN).await;
+        assert_eq!(v["five_hour"]["pct"], 12.5);
+        assert!(v.get("seven_day").is_none(), "{v}");
+        let parsed = crate::collectors::remote::parse_limits(&v).unwrap();
+        assert_eq!(parsed["five_hour"]["reset"], now as i64 + 3600);
+
         let (_, v) = get(addr, "/v1/usage?rev=-1", TOKEN).await;
         let (rev, hours) = parse_usage(&v).unwrap();
         assert_eq!(hours, Some(vec![]));
@@ -458,7 +526,7 @@ mod tests {
     #[tokio::test]
     async fn short_tokens_are_refused() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let cfg = Config { token: "short".into(), host: "x".into(), home: PathBuf::from("/nonexistent") };
+        let cfg = Config { token: "short".into(), host: "x".into(), home: PathBuf::from("/nonexistent"), live_limits: false };
         assert!(run_on(listener, cfg).await.is_err());
     }
 }

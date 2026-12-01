@@ -240,6 +240,18 @@ CODEX = {"type": "ai", "provider": "codex",
          "models": [{"name": "gpt-5-codex", "tokens": 250000}, {"name": "gpt-5", "tokens": 60000}],
          "last_active": NOW - 600}
 
+# Voice input on the AI page ("voice": true in the layout): the mic button, then each
+# state of the panel, fed as the app's {"type":"voice"} messages.
+VOICE_LAYOUT = {"type": "layout", "pages": PAGES, "ordered": True, "nav": "bottom", "seconds": False,
+                "voice": True}
+VOICE_SHOTS = [
+    ("voice", None),
+    ("voice-listening", {"type": "voice", "state": "listening", "level": 62, "elapsed_ms": 7000}),
+    ("voice-working", {"type": "voice", "state": "working"}),
+    ("voice-done", {"type": "voice", "state": "done", "text": "Wie wird das Wetter morgen in Wien?"}),
+    ("voice-error", {"type": "voice", "state": "error", "error": "Speech recognition is not set up on the PC"}),
+]
+
 # Screenshot name -> page shown. The tour animation uses the same order.
 SHOTS = ["home", "stats", "ai", "calendar", "weather", "media", "plex", "shortcuts", "games", "network",
          "github", "timer", "printer"]
@@ -289,6 +301,12 @@ def main():
         shoot("alert", "home")
         page.evaluate("f => shots.feed(f)", [{"json": {"type": "alert", "clear": True}}, {"json": CODEX}])
         shoot("codex", "ai")
+        claude = next(f for f in frames() if f.get("json", {}).get("type") == "ai")
+        page.evaluate("f => shots.feed(f)", [claude, {"json": VOICE_LAYOUT}])
+        for name, msg in VOICE_SHOTS:
+            if msg:
+                page.evaluate("f => shots.feed(f)", [{"json": msg}])
+            shoot(name, "ai")
         browser.close()
     srv.shutdown()
 

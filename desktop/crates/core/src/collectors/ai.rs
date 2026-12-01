@@ -21,6 +21,8 @@ use serde_json::{json, Map, Value};
 
 use super::Ctx;
 pub use claude::Claude;
+pub(crate) use claude::claude_limits;
+pub(crate) use live::LivePoll;
 use codex::Codex;
 use time::{day_of, now_ms, DAY_MS, HOUR_MS};
 
@@ -73,7 +75,10 @@ pub async fn run(ctx: Ctx) {
         };
         let st = state.take().unwrap_or_else(State::new);
         // Claude Code on a server (Settings > AI): hourly records merged into the numbers.
-        let remote = ctx.remote.borrow().usage.clone();
+        let (remote, remote_limits) = {
+            let r = ctx.remote.borrow();
+            (r.usage.clone(), r.limits.clone())
+        };
         let live = if ai.live_limits && agent != "codex" {
             let now = now_ms();
             let active = now - claude_last * 1000 < LIVE_RECENT_MS;
@@ -88,7 +93,7 @@ pub async fn run(ctx: Ctx) {
             let codex_on =
                 agent == "codex" || (agent == "auto" && cdir.as_deref().is_some_and(Path::is_dir));
             let claude = (agent != "codex")
-                .then(|| st.claude.snapshot(st.home.as_deref(), now, live.as_ref(), &remote));
+                .then(|| st.claude.snapshot(st.home.as_deref(), now, live.as_ref(), &remote, remote_limits.as_ref()));
             let codex = codex_on.then(|| st.codex.snapshot(cdir.as_deref(), now));
             (st, claude, codex)
         });

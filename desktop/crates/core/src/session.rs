@@ -13,7 +13,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 
 use crate::pages::{home_message, layout_message};
-use crate::protocol::{hello, Incoming};
+use crate::protocol::{hello, parse_voice, Incoming};
 use crate::settings::{Location, Settings, State, Status};
 
 type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -441,6 +441,11 @@ impl Task {
                 incoming = stream.next() => match incoming {
                     Some(Ok(Message::Text(text))) => forward(&text, &self.incoming_tx),
                     Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return End::Lost { was_up: true },
+                    Some(Ok(Message::Binary(frame))) => {
+                        if let Some(msg) = parse_voice(&frame) {
+                            let _ = self.incoming_tx.send(msg);
+                        }
+                    }
                     Some(Ok(_)) => {}
                 },
                 out = self.out_rx.recv() => match out {
@@ -879,7 +884,11 @@ mod tests {
             Incoming::Speedtest,
             Incoming::Shortcut { id: 4 },
             Incoming::Other(json!({"type": "unknown", "x": 1})),
+            Incoming::Voice(std::sync::Arc::new(vec![1, 2, 3, 4])),
         ];
+        ws.send(Message::binary(b"VOC1\x01\x02\x03\x04".to_vec()))
+            .await
+            .unwrap();
         for want in expected {
             let got = timeout(WAIT, rx.recv())
                 .await

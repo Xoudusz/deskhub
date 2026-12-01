@@ -8,6 +8,21 @@ pub fn hello(token: &str) -> Value {
     json!({"type": "hello", "token": token})
 }
 
+/// Magic of the binary voice frame the board sends: "VOC1" + s16le 16 kHz mono PCM.
+pub const VOICE_MAGIC: &[u8; 4] = b"VOC1";
+/// Longest recording accepted (10 s of 16 kHz s16le).
+pub const VOICE_MAX_PCM: usize = 320_000;
+
+/// Parse a binary frame from the board: `Voice` when it is a valid VOC1 frame.
+pub fn parse_voice(frame: &[u8]) -> Option<Incoming> {
+    let pcm = frame.strip_prefix(VOICE_MAGIC.as_slice())?;
+    let pcm = &pcm[..pcm.len() & !1];
+    if pcm.is_empty() || pcm.len() > VOICE_MAX_PCM {
+        return None;
+    }
+    Some(Incoming::Voice(std::sync::Arc::new(pcm.to_vec())))
+}
+
 /// A message from the board, parsed. Anything unknown or malformed is `Other`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Incoming {
@@ -35,6 +50,8 @@ pub enum Incoming {
     Shortcut {
         id: i64,
     },
+    /// A recorded utterance: a VOC1 frame with the magic stripped (s16le 16 kHz mono PCM).
+    Voice(std::sync::Arc<Vec<u8>>),
     Other(Value),
 }
 
@@ -80,6 +97,34 @@ fn text(v: &Value, key: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn voc(pcm: &[u8]) -> Vec<u8> {
+        let mut f = VOICE_MAGIC.to_vec();
+        f.extend_from_slice(pcm);
+        f
+    }
+
+    #[test]
+    fn voice_frame_ok() {
+        let got = parse_voice(&voc(&[1, 2, 3, 4]));
+        assert_eq!(got, Some(Incoming::Voice(std::sync::Arc::new(vec![1, 2, 3, 4]))));
+    }
+
+    #[test]
+    fn voice_frame_rejects_bad_input() {
+        assert_eq!(parse_voice(b"ART1\x01\x02"), None);
+        assert_eq!(parse_voice(b"VOC1"), None);
+        assert_eq!(parse_voice(b"VO"), None);
+        assert_eq!(parse_voice(&voc(&vec![0; VOICE_MAX_PCM + 2])), None);
+        assert!(parse_voice(&voc(&vec![0; VOICE_MAX_PCM])).is_some());
+    }
+
+    #[test]
+    fn voice_frame_drops_odd_byte() {
+        let got = parse_voice(&voc(&[1, 2, 3]));
+        assert_eq!(got, Some(Incoming::Voice(std::sync::Arc::new(vec![1, 2]))));
+        assert_eq!(parse_voice(&voc(&[9])), None);
+    }
 
     fn parse_str(s: &str) -> Incoming {
         Incoming::from_value(serde_json::from_str(s).unwrap())

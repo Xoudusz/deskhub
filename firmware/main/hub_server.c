@@ -275,6 +275,7 @@ static void on_close(httpd_handle_t hd, int fd)
 
 typedef struct {
     int fd;
+    bool bin;
     size_t len;
     char data[];
 } send_job_t;
@@ -284,7 +285,7 @@ static void send_work(void *arg)
     send_job_t *job = arg;
     if (job->fd == s_client && job->fd >= 0) {
         httpd_ws_frame_t f = {
-            .type = HTTPD_WS_TYPE_TEXT,
+            .type = job->bin ? HTTPD_WS_TYPE_BINARY : HTTPD_WS_TYPE_TEXT,
             .payload = (uint8_t *)job->data,
             .len = job->len,
             .final = true,
@@ -302,11 +303,33 @@ void hub_server_send(const char *json)
     send_job_t *job = malloc(sizeof(send_job_t) + len + 1);
     if (!job) return;
     job->fd = fd;
+    job->bin = false;
     job->len = len;
     memcpy(job->data, json, len + 1);
     if (httpd_queue_work(s_server, send_work, job) != ESP_OK) {
         free(job);
     }
+}
+
+bool hub_server_send_binary(const char magic[4], const void *data, size_t len)
+{
+    int fd = s_client;
+    if (!s_server || fd < 0) return false;
+    // Up to a few hundred KB (a voice recording): PSRAM first.
+    size_t size = sizeof(send_job_t) + 4 + len;
+    send_job_t *job = heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!job) job = heap_caps_malloc(size, MALLOC_CAP_8BIT);
+    if (!job) return false;
+    job->fd = fd;
+    job->bin = true;
+    job->len = 4 + len;
+    memcpy(job->data, magic, 4);
+    if (len) memcpy(job->data + 4, data, len);
+    if (httpd_queue_work(s_server, send_work, job) != ESP_OK) {
+        free(job);
+        return false;
+    }
+    return true;
 }
 
 bool hub_server_pc_online(void)
@@ -321,6 +344,8 @@ void hub_server_start(void)
     cfg.close_fn = on_close;
     cfg.lru_purge_enable = true;
     cfg.max_open_sockets = 4;
+    // A voice recording (up to 320 KB in one frame) may need a while on a weak link.
+    cfg.send_wait_timeout = 15;
     if (httpd_start(&s_server, &cfg) != ESP_OK) {
         ESP_LOGE(TAG, "http server failed to start");
         return;

@@ -3,8 +3,10 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "audio.h"
 #include "icons.h"
 #include "ui_internal.h"
+#include "voice.h"
 
 #define CARD_W ((CONTENT_W - 2 * 12) / 3)
 #define TOP_H (UI_COMPACT ? 150 : 166)
@@ -12,6 +14,17 @@
 #define CHART_W 400
 
 hub_claude_t g_claude;
+hub_voice_t g_voice;
+bool g_voice_enabled;
+
+// Voice input: the mic button in the history card's header and the panel over that card.
+#define MIC_BTN 32
+typedef struct {
+    lv_obj_t *btn, *btn_icon;    // mic / stop, over the panel
+    lv_obj_t *root;              // the panel (covers the history card)
+    lv_obj_t *dot, *icon, *title, *bar, *time, *body, *hint;
+} voice_panel_t;
+static voice_panel_t s_v;
 
 // A limit card, all left-aligned: caption, percentage, bar, reset time, then a
 // muted line ("as of ...", or what an estimate means).
@@ -151,6 +164,209 @@ static void set_limit(limit_card_t *c, float pct)
     lv_obj_set_style_text_color(c->pct, lv_color_hex(color), 0);
 }
 
+// ---- voice input -------------------------------------------------------------------
+
+static void set_shown(lv_obj_t *o, bool shown)
+{
+    if (shown) lv_obj_remove_flag(o, LV_OBJ_FLAG_HIDDEN);
+    else lv_obj_add_flag(o, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void set_text(lv_obj_t *label, const char *text)
+{
+    if (strcmp(lv_label_get_text(label), text) != 0) lv_label_set_text(label, text);
+}
+
+static void voice_btn_cb(lv_event_t *e)
+{
+    (void)e;
+    voice_toggle();
+}
+
+// Tap the panel to close a transcript or an error.
+static void voice_panel_cb(lv_event_t *e)
+{
+    (void)e;
+    if (g_voice.state == VOICE_DONE || g_voice.state == VOICE_ERROR) {
+        g_voice.state = VOICE_IDLE;
+        voice_ui_refresh();
+    }
+}
+
+// While listening: the level, the time so far and the blinking privacy dot.
+static void voice_live(void)
+{
+    if (!s_v.root || g_voice.state != VOICE_LISTENING) return;
+    int level = g_voice.level < 0 ? 0 : g_voice.level > 100 ? 100 : g_voice.level;
+    lv_bar_set_value(s_v.bar, level, LV_ANIM_OFF);
+    int max_s = HUB_VOICE_MAX_MS / 1000;
+    int s = g_voice.elapsed_ms / 1000;
+    s = s < 0 ? 0 : s > max_s ? max_s : s;
+    char buf[32];
+    snprintf(buf, sizeof(buf), "0:%02d / 0:%02d", s, max_s);
+    set_text(s_v.time, buf);
+    // Blinks between full and faint (half seconds of the recording), never off: the mic is on.
+    lv_opa_t opa = (g_voice.elapsed_ms / 500) & 1 ? LV_OPA_30 : LV_OPA_COVER;
+    if (lv_obj_get_style_bg_opa(s_v.dot, 0) != opa) lv_obj_set_style_bg_opa(s_v.dot, opa, 0);
+}
+
+static void voice_timer_cb(lv_timer_t *t)
+{
+    (void)t;
+    voice_poll();
+    voice_live();
+}
+
+void voice_ui_refresh(void)
+{
+    if (!s_v.root) return;
+    const hub_voice_state_t st = g_voice.state;
+    bool can = g_voice_enabled && audio_mic_available();
+    // Offline, the header's right side says so (s_offline) and there is nobody to send to.
+    set_shown(s_v.btn, can && g_pc_online && st != VOICE_WORKING);
+    set_text(s_v.btn_icon, st == VOICE_LISTENING ? ICON_STOP : ICON_MIC);
+    set_shown(s_v.root, st != VOICE_IDLE);
+    if (st == VOICE_IDLE) return;
+
+    const bool listening = st == VOICE_LISTENING;
+    set_shown(s_v.dot, listening);
+    set_shown(s_v.icon, !listening);
+    set_shown(s_v.bar, listening);
+    set_shown(s_v.time, listening);
+    set_shown(s_v.body, !listening);
+    const char *icon = ICON_MIC, *title = "", *body = "", *hint = "Tap to close";
+    uint32_t icon_col = COL_MUTED, body_col = COL_MUTED;
+    switch (st) {
+    case VOICE_LISTENING:
+        title = "Listening";
+        hint = "Tap stop to send";
+        break;
+    case VOICE_WORKING:
+        icon = ICON_HOURGLASS_BOTTOM;
+        title = "Transcribing...";
+        body = "Your PC turns the recording into text";
+        hint = "";
+        break;
+    case VOICE_DONE:
+        if (g_voice.text[0]) {
+            icon = ICON_CHECK;
+            icon_col = COL_GOOD;
+            title = "You said";
+            body = g_voice.text;
+            body_col = COL_TEXT;
+        } else {
+            title = "Nothing heard";
+            body = "Tap the mic and speak a little closer to the board";
+        }
+        break;
+    default:   // VOICE_ERROR
+        icon = ICON_ERROR;
+        icon_col = COL_BAD;
+        title = "Voice input failed";
+        body = g_voice.text[0] ? g_voice.text : "Something went wrong";
+        body_col = COL_TEXT;
+        break;
+    }
+    set_text(s_v.icon, icon);
+    lv_obj_set_style_text_color(s_v.icon, lv_color_hex(icon_col), 0);
+    set_text(s_v.title, title);
+    set_text(s_v.body, body);
+    lv_obj_set_style_text_color(s_v.body, lv_color_hex(body_col), 0);
+    set_text(s_v.hint, hint);
+    voice_live();
+}
+
+void ui_set_voice(bool enabled)
+{
+    g_voice_enabled = enabled;
+    if (!enabled) {
+        voice_abort();
+        g_voice.state = VOICE_IDLE;
+    }
+    voice_ui_refresh();
+}
+
+void ui_voice_result(hub_voice_state_t state, const char *text, int level, int elapsed_ms)
+{
+#ifndef HUB_SIM
+    // The board takes an answer only while it waits for one (not after giving up).
+    if (g_voice.state != VOICE_WORKING || state == VOICE_LISTENING || state == VOICE_IDLE) return;
+#endif
+    if (state == VOICE_WORKING && g_voice.state == VOICE_WORKING) return;   // keeps its timeout
+    g_voice.state = state;
+    g_voice.since_ms = lv_tick_get();
+    g_voice.level = level;
+    g_voice.elapsed_ms = elapsed_ms;
+    strlcpy(g_voice.text, text ? text : "", sizeof(g_voice.text));
+    voice_ui_refresh();
+}
+
+// The panel covers the whole history card (as the alert does); the mic button sits in
+// the card's header at the top right, above the panel, so it stays where it was.
+static void voice_create(lv_obj_t *hist, int card_h)
+{
+    const int edge = lv_obj_get_style_pad_left(hist, 0) + lv_obj_get_style_border_width(hist, 0);
+    const int iw = CONTENT_W - 2 * edge, ih = card_h - 2 * edge;
+    const int title_h = lv_font_get_line_height(g_font_24), hint_h = lv_font_get_line_height(g_font_14);
+    const int body_y = title_h + 14;
+
+    lv_obj_t *p = lv_obj_create(hist);
+    s_v.root = p;
+    lv_obj_remove_style_all(p);
+    lv_obj_add_flag(p, LV_OBJ_FLAG_IGNORE_LAYOUT | LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_HIDDEN);
+    lv_obj_remove_flag(p, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_style_bg_color(p, lv_color_hex(COL_CARD), 0);
+    lv_obj_set_style_bg_opa(p, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(p, lv_obj_get_style_radius(hist, 0), 0);
+    lv_obj_set_style_border_color(p, lv_color_hex(COL_BORDER), 0);
+    lv_obj_set_style_border_width(p, lv_obj_get_style_border_width(hist, 0), 0);
+    lv_obj_set_style_pad_all(p, lv_obj_get_style_pad_left(hist, 0), 0);
+    lv_obj_set_size(p, CONTENT_W, card_h);
+    lv_obj_set_pos(p, -edge, -edge);
+    lv_obj_add_event_cb(p, voice_panel_cb, LV_EVENT_CLICKED, NULL);
+
+    // Header: a 24 px slot (red dot or icon), the title.
+    s_v.dot = lv_obj_create(p);
+    lv_obj_remove_style_all(s_v.dot);
+    lv_obj_set_size(s_v.dot, 12, 12);
+    lv_obj_set_style_radius(s_v.dot, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(s_v.dot, lv_color_hex(COL_BAD), 0);
+    lv_obj_set_style_bg_opa(s_v.dot, LV_OPA_COVER, 0);
+    lv_obj_set_pos(s_v.dot, 6, (title_h - 12) / 2);
+    s_v.icon = ui_label(p, g_icon_24, COL_MUTED, ICON_MIC);
+    lv_obj_set_pos(s_v.icon, 0, (title_h - 24) / 2);
+    s_v.title = ui_label(p, g_font_24, COL_TEXT, "");
+    lv_obj_set_width(s_v.title, iw - 32 - MIC_BTN - 12);
+    lv_label_set_long_mode(s_v.title, LV_LABEL_LONG_DOT);
+    lv_obj_set_pos(s_v.title, 32, 0);
+
+    // Listening: the level bar and the time on one row.
+    const int time_w = 120, row_h = lv_font_get_line_height(g_font_20);
+    s_v.bar = ui_bar(p, COL_ACCENT2);
+    lv_obj_set_size(s_v.bar, iw - time_w - 16, 8);
+    lv_obj_set_pos(s_v.bar, 0, body_y + (row_h - 8) / 2);
+    s_v.time = ui_label(p, g_font_20, COL_MUTED, "");
+    lv_obj_set_width(s_v.time, time_w);
+    lv_obj_set_style_text_align(s_v.time, LV_TEXT_ALIGN_RIGHT, 0);
+    lv_obj_set_pos(s_v.time, iw - time_w, body_y);
+
+    // Otherwise: the transcript, error or note, wrapped down to the hint.
+    const int hint_y = ih - hint_h;
+    s_v.body = ui_label(p, g_font_20, COL_TEXT, "");
+    lv_obj_set_size(s_v.body, iw, hint_y - 8 - body_y);
+    lv_label_set_long_mode(s_v.body, LV_LABEL_LONG_DOT);
+    lv_obj_set_pos(s_v.body, 0, body_y);
+    s_v.hint = ui_label(p, g_font_14, COL_MUTED, "");
+    lv_obj_set_pos(s_v.hint, 0, hint_y);
+
+    // Created after the panel, so it is drawn (and tapped) on top of it.
+    s_v.btn = ui_round_button(hist, MIC_BTN, COL_ACCENT, g_icon_24, ICON_MIC, voice_btn_cb, NULL);
+    s_v.btn_icon = lv_obj_get_child(s_v.btn, 0);
+    lv_obj_align(s_v.btn, LV_ALIGN_TOP_RIGHT, 0, -(MIC_BTN - lv_font_get_line_height(g_font_14)) / 2);
+
+    lv_timer_create(voice_timer_cb, 100, NULL);
+}
+
 void claude_create(lv_obj_t *page)
 {
     make_limit_card(page, &s_5h, 0, "5-HOUR LIMIT");
@@ -227,6 +443,7 @@ void claude_create(lv_obj_t *page)
     s_offline = ui_label(hist, g_font_14, COL_DIM, "Start the companion app on your PC");
     lv_obj_align(s_offline, LV_ALIGN_TOP_RIGHT, 0, 0);
 
+    voice_create(hist, CONTENT_H - TOP_H - 12);
     claude_refresh();
 }
 
@@ -310,6 +527,7 @@ void claude_refresh(void)
         lv_obj_remove_flag(s_offline, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(s_peak, LV_OBJ_FLAG_HIDDEN);
     }
+    voice_ui_refresh();   // the mic button shows only while the PC is there
     refresh_limits();
 
     char buf[32];

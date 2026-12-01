@@ -943,6 +943,12 @@ function aiHtml(): string {
         : "Empty: Allow / Deny on the board for a server's permission requests. A program (Termius.exe), its full path or a URL"),
     ...(remoteNote ? [text(remoteNote)] : []),
   ].join(""));
+  const voice = card("Voice input", "Speak to Claude from the board", [
+    row("Voice input", tgl(`data-k="aiVoice"`, a.voice),
+      "Tap the mic on the board's Claude page to speak. Needs the ESP32-P4 board and the deskhub-voice service; uses the server token above."),
+    row("Voice service address", `<input class="txt" data-k="aiVoiceUrl" value="${esc(a.voice_url)}" placeholder="http://192.168.1.10:8792" spellcheck="false">`,
+      "Empty = off. Plain HTTP: use it on your own network only"),
+  ].join(""));
   const alerts = card("Alerts", "Shows on the board when Claude Code waits for you", [
     row("Waiting alerts", tgl(`data-k="aiAlerts"`, a.alerts)),
     row("Idle alert after", `<input class="num" type="number" min="0" max="3600" data-k="aiIdle" value="${a.idle_alert_seconds}"> s`,
@@ -954,7 +960,7 @@ function aiHtml(): string {
       "alert_log.jsonl in .deskhub: every hook event and alert, the newest 2000 lines"),
     ...(alertLogNote ? [text(alertLogNote)] : []),
   ].join(""));
-  return usage + cc + server + alerts + log;
+  return usage + cc + server + voice + alerts + log;
 }
 
 // Settings > AI > Recent alerts: the alert log, asked with the server status every 3 s.
@@ -1512,6 +1518,9 @@ main.addEventListener("change", e => {
     case "aiAlerts":
       void save({ ai: { alerts: on } });
       return;
+    case "aiVoice":
+      void save({ ai: { voice: on } });
+      return;
     case "aiRemoteUrl": {
       const v = t.value.trim().replace(/\/+$/, "");
       remoteNote = v && !/^https?:\/\/[^\s/]+$/.test(v) ? "Use an address like http://192.168.1.10:8791" : "";
@@ -1519,6 +1528,7 @@ main.addEventListener("change", e => {
       else render(true);
       return;
     }
+    case "aiVoiceUrl": void save({ ai: { voice_url: t.value.trim() } }); return;
     case "aiRemoteOpen": void save({ ai: { remote_open: t.value.trim() } }); return;
     case "aiRemoteToken":
       void api.remoteTokenSet(t.value)

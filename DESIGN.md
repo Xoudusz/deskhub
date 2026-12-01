@@ -306,6 +306,15 @@ icon on-primary on accent, else text; sizes 32-48 small, 68-72 secondary, 88-92 
 idle icon text-muted), badge (12 px circle with a 2 px rail ring). Pill buttons 180x56: primary
 = primary / on-primary, secondary = surface-raised. Shortcut tile: card with a user tint
 (pressed mix 90 % toward card; checked darkened fill + lightened 2 px border; disabled 40 %).
+Voice input (`ui_claude.c`, AI page): a 32 px `primary` round button with the mic icon (stop
+while recording) at the top right of the history card's header, only with the layout's
+`voice` flag, a microphone and the PC online. Its panel covers the history card like the
+alert (surface, 1 px border, card radius): a 24 px slot (12 px `error` dot blinking between
+100 % and 30 % while listening; else a 24 px icon: hourglass `text-muted`, check `success`,
+error `error`), a 24 px title ("Listening", "Transcribing...", "You said", "Nothing heard",
+"Voice input failed"), then the level bar (`ui_bar`, `data.series-1`) with "0:07 / 0:10" (20,
+`text-muted`) or the wrapped text (20; transcript and errors `text`, notes `text-muted`), and a
+14 px `text-muted` hint at the bottom ("Tap to close"). A tap on the panel closes it.
 
 App components (`styles.css`, `settings.css`): card `.swc` (1 px line, radius 10, header tinted
 accent 10 %, uppercase accent label), row `.swr`, button (panel, 1 px line, radius 8; `.on` =

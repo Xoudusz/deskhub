@@ -328,6 +328,8 @@ static void on_layout(const cJSON *m)
     ui_set_clock_seconds(get_bool(m, "seconds"));
     const cJSON *snd = cJSON_GetObjectItemCaseSensitive(m, "sound");
     if (cJSON_IsObject(snd)) sounds_set(snd);
+    // "voice": true shows the mic button on the AI page (absent = off, as older companions).
+    ui_set_voice(get_bool(m, "voice"));
     display_unlock();
     // "pc_sleep": what the board does while the PC's display sleeps: "off" | "clock" | "none".
     char sleep[8];
@@ -608,6 +610,35 @@ static void on_alert(const cJSON *m)
     display_unlock();
 }
 
+// Voice input, the app's answer to a recording: {"type":"voice","state":"working"},
+// {"type":"voice","state":"done","text":"..."} ("" = nothing heard) or
+// {"type":"voice","state":"error","error":"..."}. "listening" with "level" (0-100) and
+// "elapsed_ms" previews the recording screen in the simulator; the board ignores it.
+static void on_voice(const cJSON *m)
+{
+    static char text[HUB_VOICE_TEXT];
+    char state[12];
+    copy_str(state, sizeof(state), m, "state");
+    hub_voice_state_t st;
+    text[0] = 0;
+    if (!strcmp(state, "working")) {
+        st = VOICE_WORKING;
+    } else if (!strcmp(state, "done")) {
+        st = VOICE_DONE;
+        copy_str(text, sizeof(text), m, "text");
+    } else if (!strcmp(state, "error")) {
+        st = VOICE_ERROR;
+        copy_str(text, sizeof(text), m, "error");
+    } else if (!strcmp(state, "listening")) {
+        st = VOICE_LISTENING;
+    } else {
+        return;
+    }
+    display_lock();
+    ui_voice_result(st, text, (int)get_num(m, "level", 0), (int)get_num(m, "elapsed_ms", 0));
+    display_unlock();
+}
+
 void hub_dispatch_json(const cJSON *m, const char *type)
 {
     if (strcmp(type, "stats") == 0) on_stats(m);
@@ -631,6 +662,7 @@ void hub_dispatch_json(const cJSON *m, const char *type)
     else if (strcmp(type, "steam") == 0) on_steam(m);
     else if (strcmp(type, "net") == 0) on_net(m);
     else if (strcmp(type, "github") == 0) on_github(m);
+    else if (strcmp(type, "voice") == 0) on_voice(m);
     else if (strcmp(type, "ping") == 0) { /* keeps the link marked online */ }
     else ESP_LOGD(TAG, "unknown type %s", type);
 }

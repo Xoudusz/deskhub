@@ -66,3 +66,11 @@ windows = { version = "0.62", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+# https on Linux for the server relay's live plan limits (api.anthropic.com). rustls, no OpenSSL.
+[target.'cfg(not(windows))'.dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+
+[dev-dependencies]
+# The fake HTTP server in the voice collector tests.
+tokio = { version = "1", features = ["io-util"] }

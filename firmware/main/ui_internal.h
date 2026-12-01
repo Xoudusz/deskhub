@@ -120,6 +120,10 @@ const char *ui_agent_name(void);                // "Claude Code" / "Codex"
 uint32_t ui_agent_color(void);                  // brand accent for charts and badges
 
 extern hub_claude_t g_claude;
+// Voice input on the AI page (state machine in voice.c; the panel in ui_claude.c).
+extern hub_voice_t g_voice;
+extern bool g_voice_enabled;   // the layout's "voice" flag
+void voice_ui_refresh(void);   // after g_voice changed state
 void claude_create(lv_obj_t *page);
 void claude_refresh(void);
 void claude_tick(void);

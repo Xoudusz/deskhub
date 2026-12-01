@@ -378,6 +378,18 @@ If the picture is upside down, or taps land on the wrong side, turn on `HUB_ROTA
 
 The P4 has a speaker. It plays a sound when an agent waits for you, when the timer ends and before a calendar event starts. Choose each sound, the volume and the reminder time, or mute it, in the desktop app under Settings > Sound; **Test** plays a sound right away. The 4.3B has no speaker.
 
+### Voice input
+
+The P4 also has microphones. With voice input on, the Claude page shows a mic button: tap it and speak, tap again to send (it stops by itself after 10 seconds). A red dot and a level bar show while it records. The board then shows "Transcribing..." and what you said, as text.
+
+![Voice input on the Claude page](docs/screenshots/voice-done.png)
+
+- The microphone is on only while the red dot shows. Leaving the page, the screen going dark or the PC disconnecting stops a recording.
+- The board sends the recording to the desktop app, and the app sends it to the `deskhub-voice` service on your own server. That service turns German speech into text with Whisper on the CPU: no cloud, no paid API. Nothing is stored.
+- Install the service with [server/voice/README.md](server/voice/README.md). It uses the same token as the server relay.
+- In the desktop app, open Settings > AI > Voice input, turn it on and enter the service address (for example `http://192.168.1.10:8792`).
+- The 4.3B has no microphone, so it never shows the button. Sounds are muted while a recording runs.
+
 ## Steam
 
 The Games page shows the game you're playing, with its cover and how long this session has run, and your five most recent games. Tap a recent game to launch it. The Home widget `game` shows the same game in a small card.
@@ -720,13 +732,15 @@ DESKHUB_RELAY_TOKEN=<random, 16+ characters> DESKHUB_RELAY_BIND=192.168.1.10:879
 
 Run `serve` as a service (a systemd unit with `EnvironmentFile=` holding those variables). In the app, open Settings > AI > Claude Code on a server, and enter `http://192.168.1.10:8791` and the token. The status row says when it's connected and how many sessions it sees.
 
+The relay also shares the server's plan limits (5-hour and weekly), so the board's limit tiles work when Claude Code runs only on the server. It uses the server's Claude Code sign-in; set `DESKHUB_RELAY_LIVE_LIMITS=0` to turn that off.
+
 **Allow / Deny on the board.** A permission request from the server shows what it asks for ("Bash: npm test", a file path or a URL) with **Allow** and **Deny** buttons: on Home as a check and a cross, on the AI page next to **Not now**. Tapping one answers Claude Code on the server, once: it never adds an "always allow" rule. The terminal dialog stays open meanwhile, and whichever answers first wins; an answer that comes too late is refused. `deskhub-relay install-hooks` turns this on (the marker file `~/.deskhub/board_decisions`); delete that file to turn it off.
 
 **Or open your SSH client instead.** If you answer in the terminal anyway, set Settings > AI > *Claude Code on a server* > **Show on PC opens**, for example `Termius.exe`. A server's alert then shows **Show on PC** instead of Allow and Deny: tapping it brings that program to the front (or starts it when it isn't running; a full path or a URL works too). The dialog in the terminal stays as it is.
 
 **Why did it alert?** Settings > AI > **Recent alerts** lists what made the board alert, newest first: every hook event (Stop, a permission request, an idle notice from Claude Code, a question), on this PC or a server, and every alert shown, cleared, dismissed or answered. The full log is `alert_log.jsonl` in `.deskhub` in your home folder (newest 2000 lines); it holds no prompts or commands beyond what the alert shows.
 
-The relay sends only session state, the hook event that set it, project folder name, Claude's notification text, what a permission request asks for and hourly token counts per model. It speaks plain HTTP with a token, so use it only on your own network or over a VPN: anyone with the token on your network could answer a waiting permission request.
+The relay sends only session state, the hook event that set it, project folder name, Claude's notification text, what a permission request asks for, hourly token counts per model and the plan limit percentages. It speaks plain HTTP with a token, so use it only on your own network or over a VPN: anyone with the token on your network could answer a waiting permission request.
 
 ## Shortcuts
 

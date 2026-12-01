@@ -1,0 +1,21 @@
+[Unit]
+Description=deskhub voice service (German speech to text)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+# Create the user once: useradd --system --no-create-home --shell /usr/sbin/nologin deskhub-voice
+User=deskhub-voice
+EnvironmentFile=/etc/deskhub-relay.env
+Environment=DESKHUB_VOICE_BIND=0.0.0.0:8792
+Environment=HF_HOME=/opt/deskhub-voice/models
+ExecStart=/opt/deskhub-voice/venv/bin/python /opt/deskhub-voice/deskhub_voice.py
+Restart=on-failure
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/opt/deskhub-voice/models
+
+[Install]
+WantedBy=multi-user.target
