@@ -234,3 +234,82 @@ def test_busy(server):
     finally:
         server.busy_lock.release()
     assert code == 503 and body == {"error": "busy"}
+
+
+def _dbg_server(debug_dir):
+    srv = dv.make_server(("127.0.0.1", 0), TOKEN, FakeModel(), FakeDetector(), ["de", "en"], debug_dir)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv
+
+
+def test_debug_saves_wav_and_json(tmp_path):
+    import os
+    import wave
+
+    srv = _dbg_server(str(tmp_path))
+    try:
+        pcm = b"\x01\x00" * 4000
+        code, body = post(srv, body=pcm)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    assert code == 200 and set(body) == {"text", "language"}
+    wavs = list(tmp_path.glob("*.wav"))
+    jsons = list(tmp_path.glob("*.json"))
+    assert len(wavs) == 1 and len(jsons) == 1 and len(list(tmp_path.iterdir())) == 2
+    assert wavs[0].stem == jsons[0].stem
+    with wave.open(str(wavs[0])) as w:
+        assert w.getframerate() == 16000 and w.getnchannels() == 1 and w.getsampwidth() == 2
+        assert w.getnframes() == len(pcm) // 2
+    meta = json.loads(jsons[0].read_text(encoding="utf-8"))
+    assert meta["language"] == "en" and meta["text"] == "Grüße öffne Äpfel"
+    assert meta["probs_allowed"] == {"de": 0.2, "en": 0.7}
+    assert list(meta["probs_top3"]) == ["en", "de", "nl"]
+    assert meta["bytes"] == len(pcm) and meta["duration_s"] == 0.25
+    for f in (wavs[0], jsons[0]):
+        assert oct(os.stat(f).st_mode & 0o777) == "0o600"
+
+
+def test_debug_prune(tmp_path):
+    import os
+    import time
+
+    old = tmp_path / "20200101T000000Z-abcd.wav"
+    old_j = tmp_path / "20200101T000000Z-abcd.json"
+    other = tmp_path / "keep-me.txt"
+    for f in (old, old_j, other):
+        f.write_bytes(b"x")
+        os.utime(f, (time.time() - 25 * 3600,) * 2)
+    new = tmp_path / "20990101T000000Z-abcd.wav"
+    new.write_bytes(b"x")
+    dv.prune_debug(str(tmp_path))
+    assert not old.exists() and not old_j.exists()
+    assert new.exists() and other.exists()
+
+
+def test_debug_off_writes_nothing(tmp_path, monkeypatch):
+    def boom(*a, **kw):
+        raise AssertionError("save_debug must not be called")
+
+    monkeypatch.setattr(dv, "save_debug", boom)
+    srv = _dbg_server(None)
+    try:
+        code, _ = post(srv, body=b"\0" * 6400)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    assert code == 200 and list(tmp_path.iterdir()) == []
+
+
+def test_debug_save_error_does_not_fail(tmp_path, capsys):
+    f = tmp_path / "afile"
+    f.write_bytes(b"x")
+    srv = _dbg_server(str(f))
+    try:
+        code, body = post(srv, body=b"\0" * 6400)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    assert code == 200 and body["text"] == "Grüße öffne Äpfel"
+    err = capsys.readouterr().err
+    assert "debug save failed" in err and "Grüße" not in err and "Äpfel" not in err

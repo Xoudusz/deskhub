@@ -16,6 +16,12 @@ ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
 ReadWritePaths=/opt/deskhub-voice/models
+# /var/lib/deskhub-voice, writable under ProtectSystem=strict (used by the opt-in debug recordings)
+StateDirectory=deskhub-voice
+StateDirectoryMode=0700
+# To keep debug recordings (audio + text, 24 h): systemctl edit deskhub-voice, then add
+#   [Service]
+#   Environment=DESKHUB_VOICE_DEBUG_DIR=/var/lib/deskhub-voice/debug
 
 [Install]
 WantedBy=multi-user.target
