@@ -1,5 +1,6 @@
 // Boards without a speaker codec (the S3 4.3B, the simulator): sounds are no-ops.
 // No microphone either; the simulator still reports one so it shows the mic button.
+#include <stdlib.h>
 #include "audio.h"
 
 void audio_init(void) {}
@@ -11,6 +12,18 @@ bool audio_play_pcm(const int16_t *mono16k, size_t n)
 {
     (void)mono16k;
     (void)n;
+    return false;
+}
+int16_t *audio_clip_copy(const int16_t *mono16k, size_t n)
+{
+    (void)mono16k;
+    (void)n;
+    return NULL;
+}
+bool audio_play_clip(int16_t *owned, size_t n)
+{
+    (void)n;
+    free(owned);
     return false;
 }
 void audio_stop_clip(void) {}

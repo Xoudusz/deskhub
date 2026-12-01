@@ -568,7 +568,7 @@ class FakeTts:
         self.secs, self.rate, self.fail = secs, rate, fail
         self.calls = []
 
-    def synthesize(self, text, lang):
+    def synthesize(self, text, lang, lock_timeout=None):
         self.calls.append((text, lang))
         if self.fail:
             raise RuntimeError("piper broke")
@@ -902,3 +902,42 @@ def test_deadline_slow_ollama_times_out(answer_env, monkeypatch):
     code, body = ask(srv)
     assert code == 502 and body == {"error": "llm unavailable"}
     assert time.monotonic() - t0 < 1.5
+
+
+def test_answer_tts_deadline_skips_audio_and_frees_lock(answer_env, monkeypatch, capsys):
+    import time
+    from types import SimpleNamespace
+
+    release = threading.Event()  # the voice blocks until the test releases it (bounded below)
+
+    class BlockingVoice:
+        def synthesize(self, text):
+            release.wait(5)
+            yield SimpleNamespace(audio_float_array=np.zeros(2205, dtype=np.float32),
+                                  sample_rate=22050)
+
+    tts = dv.Tts(voice_dir="/nonexistent", loader=lambda path: BlockingVoice())
+    monkeypatch.setattr(dv, "MIN_TTS_SECS", 0.0)
+    clk = Clock()
+
+    def on_call(n):
+        clk.t += dv.ANSWER_DEADLINE - 0.8  # 0.8 s left at TTS time -> TTS budget 0.3 s
+
+    srv, fo = answer_env([say("Die Antwort."), say("Zweite.")], tts=tts, on_call=on_call,
+                         clock=clk)
+    try:
+        t0 = time.monotonic()
+        code, body = ask(srv)
+        assert time.monotonic() - t0 < 1.5
+        assert code == 200 and body["answer"] == "Die Antwort."
+        assert body["audio_b64"] is None and body["timer_seconds"] is None
+        assert "voice: tts skipped: deadline" in capsys.readouterr().err
+        assert not srv.answer_lock.locked()
+        # the first synth still holds the Tts lock: the next request must also stay in budget
+        t0 = time.monotonic()
+        code, body = ask(srv)
+        assert time.monotonic() - t0 < 1.5
+        assert code == 200 and body["answer"] == "Zweite." and body["audio_b64"] is None
+        assert not srv.answer_lock.locked()
+    finally:
+        release.set()

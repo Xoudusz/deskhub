@@ -724,15 +724,31 @@ static bool on_speech(const uint8_t *buf, size_t len)
         ESP_LOGW(TAG, "bad speech frame: %u samples, len %u", (unsigned)n, (unsigned)len);
         return false;
     }
+    // Quick unlocked check first, so a frame nobody waits for isn't copied; checked again
+    // under the lock below.
+    if (!ui_voice_thinking()) {
+        ESP_LOGI(TAG, "speech dropped: no answer awaited");
+        return true;
+    }
+    // Copy outside the display lock: a 480 KB malloc and memcpy would stall the UI.
+    // The frame buffer is 4-byte aligned, so the samples at +8 are aligned too.
+    int16_t *copy = audio_clip_copy((const int16_t *)(buf + 8), n);
+    if (!copy) {
+        ESP_LOGW(TAG, "speech not played");
+        return true;
+    }
     // Only while the panel waits for this answer (not after the page was left or it gave up).
     // Under the display lock, so voice_abort() can't run between the check and the start:
-    // it stops what started, or the state is no longer THINKING.
+    // it stops what started, or the state is no longer THINKING. audio_play_clip() takes the
+    // copy over, so nothing is copied under the lock.
     display_lock();
     bool wanted = ui_voice_thinking();
-    // The frame buffer is 4-byte aligned, so the samples at +8 are aligned too.
-    bool played = wanted && audio_play_pcm((const int16_t *)(buf + 8), n);
+    bool played = wanted && audio_play_clip(copy, n);
     display_unlock();
-    if (!wanted) ESP_LOGI(TAG, "speech dropped: no answer awaited");
+    if (!wanted) {
+        free(copy);
+        ESP_LOGI(TAG, "speech dropped: no answer awaited");
+    }
     else if (!played) ESP_LOGW(TAG, "speech not played");
     return true;
 }

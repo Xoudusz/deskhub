@@ -644,32 +644,60 @@ class Tts:
     def voice_name(lang) -> str:
         return PIPER_VOICES["de"] if lang == "de" else PIPER_VOICES["en"]
 
-    def synthesize(self, text, lang):
-        """Return (float32 mono audio, sample rate)."""
+    def synthesize(self, text, lang, lock_timeout=None):
+        """Return (float32 mono audio, sample rate). lock_timeout: s to wait for an earlier synth."""
         name = self.voice_name(lang)
-        with self.lock:
+        wait = -1 if lock_timeout is None else max(0.0, lock_timeout)
+        if not self.lock.acquire(timeout=wait):
+            raise TimeoutError("tts busy")
+        try:
             voice = self.voices.get(name)
             if voice is None:
                 voice = self.loader(os.path.join(self.voice_dir, name + ".onnx"))
                 self.voices[name] = voice
             chunks = list(voice.synthesize(text))
+        finally:
+            self.lock.release()
         if not chunks:
             return np.zeros(0, dtype=np.float32), TTS_RATE
         audio = np.concatenate([np.asarray(c.audio_float_array, dtype=np.float32) for c in chunks])
         return audio, int(chunks[0].sample_rate)
 
 
-def speak(tts, text, lang):
-    """Return base64 s16le 16 kHz PCM, or None on any TTS failure (logged by type only)."""
+def speak(tts, text, lang, timeout=None):
+    """Return base64 s16le 16 kHz PCM, or None on any TTS failure (logged by type only).
+
+    timeout: s budget (None = unbounded). Past it, the synth thread is left to finish and
+    its result is discarded.
+    """
     if tts is None:
         return None
-    try:
-        audio, rate = tts.synthesize(text, lang)
-        pcm = to_pcm16k(audio, rate)
-        return base64.b64encode(pcm).decode("ascii") if pcm else None
-    except Exception as e:
-        print(f"voice: tts failed: {type(e).__name__}", file=sys.stderr, flush=True)
+    result = {}
+
+    def work():
+        try:
+            if timeout is None:
+                audio, rate = tts.synthesize(text, lang)
+            else:
+                audio, rate = tts.synthesize(text, lang, lock_timeout=timeout)
+            pcm = to_pcm16k(audio, rate)
+            result["audio"] = base64.b64encode(pcm).decode("ascii") if pcm else None
+        except Exception as e:
+            result["error"] = type(e).__name__
+
+    worker = threading.Thread(target=work, daemon=True)
+    worker.start()
+    worker.join(timeout)
+    if worker.is_alive():
+        print("voice: tts skipped: deadline", file=sys.stderr, flush=True)
         return None
+    if result.get("error") == "TimeoutError":   # an earlier synth still holds the voice
+        print("voice: tts skipped: deadline", file=sys.stderr, flush=True)
+        return None
+    if "error" in result:
+        print(f"voice: tts failed: {result['error']}", file=sys.stderr, flush=True)
+        return None
+    return result.get("audio")
 
 
 def load_model(langs):
@@ -852,7 +880,7 @@ def make_server(bind, token, model, detector=None, langs=None, debug_dir=None,
                 t1 = time.monotonic()
                 memory.add(text, answer, lang)
                 if deadline - clock() >= MIN_TTS_SECS:
-                    audio = speak(tts, answer, lang)
+                    audio = speak(tts, answer, lang, timeout=deadline - clock() - 0.5)
                 else:
                     audio = None
                     print("voice: tts skipped: deadline", file=sys.stderr, flush=True)
