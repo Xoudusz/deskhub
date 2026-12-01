@@ -1,6 +1,6 @@
 # deskhub voice service
 
-Small HTTP service that turns a short German recording into text (faster-whisper, CPU, `small` model). The PC app POSTs raw PCM and shows the text on the board.
+Small HTTP service that turns a short German or English recording into text (faster-whisper, CPU, `small` model). The PC app POSTs raw PCM and shows the text on the board.
 
 LAN only, plain HTTP, same trust level as the deskhub relay. Do not expose it to the internet. Requests need the relay token as a Bearer token.
 
@@ -33,7 +33,7 @@ curl -s -X POST http://SERVER:8792/v1/transcribe \
 ## API
 
 - `POST /v1/transcribe`: body is raw signed 16-bit little-endian PCM, 16 kHz, mono. Max 400 000 bytes (~12 s). Header `Authorization: Bearer <token>`.
-  - `200 {"text": "..."}` (empty text for recordings under 3200 bytes or silence)
+  - `200 {"text": "...", "language": "en"}` (empty text for recordings under 3200 bytes or silence)
   - `401 {"error":"unauthorized"}`, `411`/`400` bad Content-Length, `413` too large
   - `503 {"error":"busy"}` while another transcription runs
   - `500 {"error":"transcription failed"}`
@@ -49,4 +49,6 @@ Audio and text are never logged.
 | `DESKHUB_VOICE_ENV` | `/etc/deskhub-relay.env` | env file read when the token is not in the environment |
 | `DESKHUB_VOICE_BIND` | `0.0.0.0:8792` | host:port to listen on |
 | `DESKHUB_VOICE_MODEL` | `small` | faster-whisper model name |
+| `DESKHUB_VOICE_LANGS` | `de,en` | comma list of allowed spoken languages. With more than one, a small detector model picks the language per recording, then the main model transcribes in it; with one, detection is skipped and the detector is not loaded |
+| `DESKHUB_VOICE_DETECT_MODEL` | `tiny` | faster-whisper model used only for language detection (extra ~75 MB download, loaded at start) |
 | `HF_HOME` | - | model download cache |
