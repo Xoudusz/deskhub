@@ -357,3 +357,168 @@ def test_prepare_audio_click_robust():
     out = dv.prepare_audio(a)
     assert np.abs(out[:7000]).max() > 0.3  # speech gained up, not held down by the click
     assert np.abs(out).max() <= 1.0
+
+
+# --- GPU backend (whisper.cpp whisper-server) ---
+
+
+class FakeWhisper:
+    """Fake whisper-server: records each /inference form, answers verbose_json."""
+
+    def __init__(self, replies):
+        import http.server
+
+        self.replies = list(replies)  # one (language, segment texts) per call
+        self.calls = []
+        fake = self
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                import email.parser
+                import io
+                import wave
+
+                body = self.rfile.read(int(self.headers["Content-Length"]))
+                msg = email.parser.BytesParser().parsebytes(
+                    b"Content-Type: " + self.headers["Content-Type"].encode() + b"\r\n\r\n" + body
+                )
+                form = {}
+                for part in msg.get_payload():
+                    form[part.get_param("name", header="content-disposition")] = part.get_payload(decode=True)
+                with wave.open(io.BytesIO(form["file"])) as w:
+                    form["wav"] = (w.getframerate(), w.getnchannels(), w.getsampwidth(), w.getnframes())
+                fake.calls.append({"path": self.path, **form})
+                lang, segs = fake.replies.pop(0)
+                out = json.dumps({
+                    "task": "transcribe", "language": lang, "duration": 1.0,
+                    "text": "".join(segs),
+                    "segments": [{"id": i, "text": s} for i, s in enumerate(segs)],
+                }).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+
+        self.srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self.url = f"http://127.0.0.1:{self.srv.server_address[1]}"
+
+    def close(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+
+
+def _gpu_server(url, debug_dir=None, cpu_loader=None):
+    srv = dv.make_server(("127.0.0.1", 0), TOKEN, None, None, ["de", "en"], debug_dir,
+                         whisper_url=url, cpu_loader=cpu_loader)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv
+
+
+def _no_cpu(langs):
+    raise AssertionError("CPU models must not load")
+
+
+@pytest.fixture
+def speech(monkeypatch):
+    monkeypatch.setattr(dv, "speech_timestamps", lambda a: [{"start": 8000, "end": 16000}])
+
+
+def test_gpu_text_and_language(speech, tmp_path):
+    fw = FakeWhisper([("english", [" Open the ", " Äpfel. "])])
+    srv = _gpu_server(fw.url, str(tmp_path), _no_cpu)
+    try:
+        code, body = post(srv, body=b"\x10\x00" * 32000)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        fw.close()
+    assert code == 200 and body == {"text": "Open the Äpfel.", "language": "en"}
+    assert len(fw.calls) == 1
+    c = fw.calls[0]
+    assert c["path"] == "/inference"
+    assert c["language"] == b"auto" and c["response_format"] == b"verbose_json"
+    assert c["temperature"] == b"0.0"
+    # 31200 samples after the 50 ms drop; span 8000-3200 .. 16000+4800 = 16000 frames
+    assert c["wav"] == (16000, 1, 2, 16000)
+    meta = json.loads(next(tmp_path.glob("*.json")).read_text(encoding="utf-8"))
+    assert meta["backend"] == "gpu" and meta["gpu_calls"] == 1 and "vad_ms" in meta
+
+
+def test_gpu_disallowed_language_retries_in_first(speech):
+    fw = FakeWhisper([("nynorsk", ["Hei"]), ("german", ["Hallo"])])
+    srv = _gpu_server(fw.url, cpu_loader=_no_cpu)
+    try:
+        code, body = post(srv, body=b"\x10\x00" * 16000)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        fw.close()
+    assert code == 200 and body == {"text": "Hallo", "language": "de"}
+    assert [c["language"] for c in fw.calls] == [b"auto", b"de"]
+
+
+def test_gpu_silence_skips_server(monkeypatch):
+    monkeypatch.setattr(dv, "speech_timestamps", lambda a: [])
+    fw = FakeWhisper([])
+    srv = _gpu_server(fw.url, cpu_loader=_no_cpu)
+    try:
+        code, body = post(srv, body=b"\0" * 16000)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        fw.close()
+    assert code == 200 and body == {"text": "", "language": "de"}
+    assert fw.calls == []
+
+
+def test_gpu_down_falls_back_to_cpu(speech, tmp_path, capsys):
+    import socket
+
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()  # nothing listens here
+    loads = []
+
+    def loader(langs):
+        loads.append(langs)
+        return FakeModel(), FakeDetector()
+
+    srv = _gpu_server(f"http://127.0.0.1:{port}", str(tmp_path), loader)
+    try:
+        r1 = post(srv, body=b"\x10\x00" * 16000)
+        with srv.busy_lock:  # wait for the debug save of the first request
+            pass
+        r2 = post(srv, body=b"\x10\x00" * 16000)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    assert r1 == r2 == (200, {"text": "Grüße öffne Äpfel", "language": "en"})
+    assert loads == [["de", "en"]]  # loaded once, lazily
+    err = capsys.readouterr().err
+    assert "gpu backend failed: URLError" in err and "Äpfel" not in err
+    metas = [json.loads(p.read_text(encoding="utf-8")) for p in tmp_path.glob("*.json")]
+    assert {m["backend"] for m in metas} == {"cpu"}
+
+
+def test_lang_code():
+    assert len(dv.LANG_CODE) == 100
+    assert dv.lang_code("english") == "en" and dv.lang_code("German") == "de"
+    assert dv.lang_code("haitian creole") == "ht"
+    assert dv.lang_code("en") == "en" and dv.lang_code("unknown") == "unknown"
+
+
+def test_to_wav_roundtrip():
+    import io
+    import wave
+
+    a = np.array([0.0, 0.5, -1.0, 2.0], dtype=np.float32)
+    with wave.open(io.BytesIO(dv.to_wav(a))) as w:
+        assert (w.getframerate(), w.getnchannels(), w.getsampwidth()) == (16000, 1, 2)
+        got = np.frombuffer(w.readframes(4), dtype="<i2")
+    assert list(got) == [0, 16383, -32767, 32767]

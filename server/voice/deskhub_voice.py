@@ -1,8 +1,12 @@
-"""deskhub voice service: short German or English PCM recording -> text (faster-whisper, CPU).
+"""deskhub voice service: short German or English PCM recording -> text.
+
+Backend: faster-whisper on the CPU, or a local whisper.cpp whisper-server (GPU) when
+DESKHUB_VOICE_WHISPER_URL is set, with the CPU path as fallback.
 
 LAN-only plain HTTP. POST /v1/transcribe with raw s16le 16 kHz mono PCM.
 """
 import hmac
+import io
 import json
 import os
 import re
@@ -10,6 +14,7 @@ import secrets
 import sys
 import threading
 import time
+import urllib.request
 import wave
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -152,6 +157,136 @@ def transcribe(model, audio, langs=None, detector=None, info=None):
     return text, picked
 
 
+WHISPER_TIMEOUT = 10  # a call takes ~3.3 s; two GPU calls + CPU fallback must fit the app's 60 s
+SPAN_PRE = 3200   # 0.2 s kept before the first speech
+SPAN_POST = 4800  # 0.3 s kept after the last speech
+# whisper-server's verbose_json "language" is the full name (whisper_lang_str_full), not the code.
+# Table from whisper.cpp v1.9.6 src/whisper.cpp g_lang.
+WHISPER_LANG_NAMES = (
+    "english=en,chinese=zh,german=de,spanish=es,russian=ru,korean=ko,french=fr,"
+    "japanese=ja,portuguese=pt,turkish=tr,polish=pl,catalan=ca,dutch=nl,arabic=ar,"
+    "swedish=sv,italian=it,indonesian=id,hindi=hi,finnish=fi,vietnamese=vi,hebrew=he,"
+    "ukrainian=uk,greek=el,malay=ms,czech=cs,romanian=ro,danish=da,hungarian=hu,tamil=ta,"
+    "norwegian=no,thai=th,urdu=ur,croatian=hr,bulgarian=bg,lithuanian=lt,latin=la,"
+    "maori=mi,malayalam=ml,welsh=cy,slovak=sk,telugu=te,persian=fa,latvian=lv,bengali=bn,"
+    "serbian=sr,azerbaijani=az,slovenian=sl,kannada=kn,estonian=et,macedonian=mk,"
+    "breton=br,basque=eu,icelandic=is,armenian=hy,nepali=ne,mongolian=mn,bosnian=bs,"
+    "kazakh=kk,albanian=sq,swahili=sw,galician=gl,marathi=mr,punjabi=pa,sinhala=si,"
+    "khmer=km,shona=sn,yoruba=yo,somali=so,afrikaans=af,occitan=oc,georgian=ka,"
+    "belarusian=be,tajik=tg,sindhi=sd,gujarati=gu,amharic=am,yiddish=yi,lao=lo,uzbek=uz,"
+    "faroese=fo,haitian creole=ht,pashto=ps,turkmen=tk,nynorsk=nn,maltese=mt,sanskrit=sa,"
+    "luxembourgish=lb,myanmar=my,tibetan=bo,tagalog=tl,malagasy=mg,assamese=as,tatar=tt,"
+    "hawaiian=haw,lingala=ln,hausa=ha,bashkir=ba,javanese=jw,sundanese=su,cantonese=yue"
+)
+LANG_CODE = dict(x.split("=") for x in WHISPER_LANG_NAMES.split(","))
+
+
+def lang_code(lang: str) -> str:
+    """'english' -> 'en'; a code passes through; anything else stays as given (not allowed)."""
+    lang = lang.strip().lower()
+    return LANG_CODE.get(lang, lang)
+
+
+def speech_timestamps(audio):
+    """Silero VAD (faster-whisper, onnx only, no Whisper model): list of {"start","end"} samples."""
+    from faster_whisper.vad import get_speech_timestamps
+
+    return get_speech_timestamps(audio)
+
+
+def to_wav(audio) -> bytes:
+    """Float [-1, 1] mono 16 kHz -> in-memory s16 WAV."""
+    pcm = (np.clip(audio, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(16000)
+        w.writeframes(pcm)
+    return buf.getvalue()
+
+
+def multipart(fields: dict, wav: bytes):
+    """Return (body, content_type) for a form with the given text fields plus file=<wav>."""
+    boundary = "----deskhub" + secrets.token_hex(16)
+    parts = []
+    for name, value in fields.items():
+        parts.append(
+            f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'.encode()
+        )
+    parts.append(
+        f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="audio.wav"\r\n'
+        "Content-Type: audio/wav\r\n\r\n".encode()
+        + wav
+        + b"\r\n"
+    )
+    parts.append(f"--{boundary}--\r\n".encode())
+    return b"".join(parts), "multipart/form-data; boundary=" + boundary
+
+
+def whisper_post(url, wav: bytes, language: str):
+    """POST to whisper-server /inference (verbose_json). Return (language code, text).
+
+    Raises OSError (connection, timeout, non-200 via HTTPError) or ValueError (bad JSON/shape).
+    """
+    body, ctype = multipart(
+        {"response_format": "verbose_json", "language": language, "temperature": "0.0"}, wav
+    )
+    req = urllib.request.Request(
+        url.rstrip("/") + "/inference", data=body, headers={"Content-Type": ctype}, method="POST"
+    )
+    with urllib.request.urlopen(req, timeout=WHISPER_TIMEOUT) as r:
+        if r.status != 200:
+            raise ValueError("status")
+        res = json.loads(r.read().decode("utf-8"))
+    if not isinstance(res, dict) or "error" in res:
+        raise ValueError("error response")
+    lang = res.get("language")
+    segs = res.get("segments")
+    if isinstance(segs, list) and segs:
+        text = " ".join(str(s.get("text", "")).strip() for s in segs)
+    else:
+        text = res.get("text")
+    if not isinstance(lang, str) or not isinstance(text, str):
+        raise ValueError("shape")
+    return lang_code(lang), text.strip()
+
+
+def transcribe_gpu(url, audio, langs, info=None):
+    """Silence gate (VAD), then whisper-server with language=auto; retry in langs[0] if the
+    detected language is not allowed. Return (text, language). Errors propagate (caller falls back).
+    """
+    t0 = time.monotonic()
+    ts = speech_timestamps(audio)
+    t1 = time.monotonic()
+    calls = 0
+    if not ts:
+        text, lang = "", langs[0]
+    else:
+        start = max(0, int(ts[0]["start"]) - SPAN_PRE)
+        end = min(len(audio), int(ts[-1]["end"]) + SPAN_POST)
+        wav = to_wav(audio[start:end])
+        lang, text = whisper_post(url, wav, "auto")
+        calls = 1
+        if lang not in langs:
+            _l, text = whisper_post(url, wav, langs[0])
+            lang = langs[0]
+            calls = 2
+    t2 = time.monotonic()
+    if info is not None:
+        info["vad_ms"] = int((t1 - t0) * 1000)
+        info["gpu_ms"] = int((t2 - t1) * 1000)
+        info["gpu_calls"] = calls
+        info["total_ms"] = int((t2 - t0) * 1000)
+    print(
+        f"voice: backend=gpu language={lang} calls={calls} vad_ms={int((t1 - t0) * 1000)} "
+        f"ms={int((t2 - t0) * 1000)}",
+        file=sys.stderr,
+        flush=True,
+    )
+    return text, lang
+
+
 def prune_debug(dirpath, now=None) -> None:
     cutoff = (time.time() if now is None else now) - DEBUG_KEEP_SECS
     for name in os.listdir(dirpath):
@@ -196,6 +331,9 @@ def save_debug(dirpath, pcm: bytes, text, lang, info, total_ms=None) -> None:
         "total_ms": total_ms if total_ms is not None else info.get("total_ms"),
         "text": text,
     }
+    for key in ("backend", "vad_ms", "gpu_ms", "gpu_calls", "gpu_error"):
+        if key in info:
+            meta[key] = info[key]
     fd = os.open(wav_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "wb") as f, wave.open(f, "wb") as w:
         w.setnchannels(1)
@@ -232,9 +370,33 @@ def load_model(langs):
     return model, detector
 
 
-def make_server(bind, token, model, detector=None, langs=None, debug_dir=None) -> ThreadingHTTPServer:
+def make_server(bind, token, model, detector=None, langs=None, debug_dir=None,
+                whisper_url=None, cpu_loader=None) -> ThreadingHTTPServer:
+    """whisper_url set: GPU backend first; the CPU models (model/detector, or cpu_loader(langs)
+    when model is None) are only used, and then loaded, on a GPU failure.
+    """
     langs = langs or ["de"]
     lock = threading.Lock()
+    cpu = {"model": model, "detector": detector}
+
+    def run(audio, info):
+        """Return (text, language, backend). Called with the busy lock held."""
+        if whisper_url:
+            try:
+                text, lang = transcribe_gpu(whisper_url, audio, langs, info)
+                return text, lang, "gpu"
+            except Exception as e:
+                print(f"voice: gpu backend failed: {type(e).__name__}, using CPU",
+                      file=sys.stderr, flush=True)
+                if info is not None:
+                    info["gpu_error"] = type(e).__name__
+        if cpu["model"] is None:
+            t = time.monotonic()
+            cpu["model"], cpu["detector"] = (cpu_loader or load_model)(langs)
+            print(f"voice: CPU models loaded in {int((time.monotonic() - t) * 1000)} ms",
+                  file=sys.stderr, flush=True)
+        text, lang = transcribe(cpu["model"], audio, langs, cpu["detector"], info)
+        return text, lang, "cpu"
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -322,7 +484,9 @@ def make_server(bind, token, model, detector=None, langs=None, debug_dir=None) -
             try:
                 info = {} if debug_dir else None
                 ts = time.monotonic()
-                text, lang = transcribe(model, prepare_audio(pcm_to_float32(data)), langs, detector, info)
+                text, lang, backend = run(prepare_audio(pcm_to_float32(data)), info)
+                if info is not None:
+                    info["backend"] = backend
                 total_ms = int((time.monotonic() - ts) * 1000)
                 self._send(200, {"text": text, "language": lang})
                 if debug_dir:
@@ -362,8 +526,21 @@ def main() -> int:
         )
         return 2
     debug_dir = os.environ.get("DESKHUB_VOICE_DEBUG_DIR", "").strip() or None
-    model, detector = load_model(langs)
-    srv = make_server((host or "0.0.0.0", int(port)), token, model, detector, langs, debug_dir)
+    whisper_url = os.environ.get("DESKHUB_VOICE_WHISPER_URL", "").strip() or None
+    if whisper_url:
+        model, detector = None, None
+        try:
+            speech_timestamps(np.zeros(16000, dtype=np.float32))  # load the silero VAD now
+        except Exception as e:
+            print(f"deskhub-voice: VAD warm-up failed: {type(e).__name__}", file=sys.stderr, flush=True)
+        print(f"deskhub-voice: backend GPU whisper.cpp at {whisper_url} "
+              "(CPU faster-whisper loads only on fallback)", file=sys.stderr, flush=True)
+    else:
+        model, detector = load_model(langs)
+        print(f"deskhub-voice: backend CPU faster-whisper "
+              f"{os.environ.get('DESKHUB_VOICE_MODEL', 'small')}", file=sys.stderr, flush=True)
+    srv = make_server((host or "0.0.0.0", int(port)), token, model, detector, langs, debug_dir,
+                      whisper_url)
     if debug_dir:
         print(f"deskhub-voice: debug saving ON: {debug_dir} (audio+text kept 24 h)",
               file=sys.stderr, flush=True)
