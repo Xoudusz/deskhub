@@ -400,6 +400,79 @@ WEATHER_DE = {
     "Unknown": "unbekannt",
 }
 
+# German verb phrase per firmware weather_text() string; {in} becomes " in <city>" or "".
+WEATHER_DE_PHRASE = {
+    "Clear": "ist es{in} klar",
+    "Mostly clear": "ist es{in} überwiegend klar",
+    "Partly cloudy": "ist es{in} teilweise bewölkt",
+    "Overcast": "ist es{in} bewölkt",
+    "Fog": "ist es{in} neblig",
+    "Drizzle": "nieselt es{in}",
+    "Freezing drizzle": "gibt es{in} gefrierenden Nieselregen",
+    "Light rain": "regnet es{in} leicht",
+    "Rain": "regnet es{in}",
+    "Heavy rain": "regnet es{in} stark",
+    "Freezing rain": "gibt es{in} gefrierenden Regen",
+    "Light snow": "schneit es{in} leicht",
+    "Snow": "schneit es{in}",
+    "Heavy snow": "schneit es{in} stark",
+    "Snow grains": "gibt es{in} Schneegriesel",
+    "Showers": "gibt es{in} Regenschauer",
+    "Heavy showers": "gibt es{in} starke Regenschauer",
+    "Snow showers": "gibt es{in} Schneeschauer",
+    "Thunderstorm": "gibt es{in} Gewitter",
+    "Storm with hail": "gibt es{in} Gewitter mit Hagel",
+    "Unknown": "ist es{in} unbekannt",
+}
+# English future-form phrase per firmware weather_text() string: adjectives "it will be X", nouns "there will be X".
+WEATHER_EN_PHRASE = {
+    "Clear": "it will be clear",
+    "Mostly clear": "it will be mostly clear",
+    "Partly cloudy": "it will be partly cloudy",
+    "Overcast": "it will be overcast",
+    "Fog": "it will be foggy",
+    "Drizzle": "it will be drizzly",
+    "Freezing drizzle": "there will be freezing drizzle",
+    "Light rain": "there will be light rain",
+    "Rain": "there will be rain",
+    "Heavy rain": "there will be heavy rain",
+    "Freezing rain": "there will be freezing rain",
+    "Light snow": "there will be light snow",
+    "Snow": "there will be snow",
+    "Heavy snow": "there will be heavy snow",
+    "Snow grains": "there will be snow grains",
+    "Showers": "there will be showers",
+    "Heavy showers": "there will be heavy showers",
+    "Snow showers": "there will be snow showers",
+    "Thunderstorm": "there will be thunderstorms",
+    "Storm with hail": "there will be thunderstorms with hail",
+    "Unknown": "it will be unknown",
+}
+# English present-tense phrase for "Right now {phrase} in {city} at {temp} °C."
+WEATHER_EN_NOW = {
+    "Clear": "it's clear",
+    "Mostly clear": "it's mostly clear",
+    "Partly cloudy": "it's partly cloudy",
+    "Overcast": "it's overcast",
+    "Fog": "it's foggy",
+    "Drizzle": "it's drizzling",
+    "Freezing drizzle": "there's freezing drizzle",
+    "Light rain": "there's light rain",
+    "Rain": "it's raining",
+    "Heavy rain": "it's raining heavily",
+    "Freezing rain": "there's freezing rain",
+    "Light snow": "there's light snow",
+    "Snow": "it's snowing",
+    "Heavy snow": "it's snowing heavily",
+    "Snow grains": "there are snow grains",
+    "Showers": "there are showers",
+    "Heavy showers": "there are heavy showers",
+    "Snow showers": "there are snow showers",
+    "Thunderstorm": "there are thunderstorms",
+    "Storm with hail": "there are thunderstorms with hail",
+    "Unknown": "the weather is unknown",
+}
+
 TOOLS = [
     {
         "type": "function",
@@ -640,8 +713,8 @@ MISSING_WEATHER = {"de": "Dafür habe ich keine Wetterdaten.",
 NO_DATA_LINE = {"de": "Keine Wetterdaten für den gefragten Tag.",
                 "en": "No weather data for the day asked."}
 WA = {  # sentence words per language
-    "de": {"tomorrow": "Morgen", "today": "Heute", "now": "Jetzt", "to": "bis", "today_lc": "heute"},
-    "en": {"tomorrow": "Tomorrow", "today": "Today", "now": "Now", "to": "to", "today_lc": "today"},
+    "de": {"tomorrow": "Morgen", "today": "Heute", "now": "Jetzt", "to": "bis", "today_lc": "heute", "tomorrow_lc": "morgen"},
+    "en": {"tomorrow": "Tomorrow", "today": "Today", "now": "Now", "to": "to", "today_lc": "today", "tomorrow_lc": "tomorrow"},
 }
 
 
@@ -659,43 +732,25 @@ def has_weather(ctx) -> bool:
     return isinstance(ctx, dict) and isinstance(ctx.get("weather"), dict) and bool(ctx["weather"])
 
 
-def _rain_clause(p, lang):
-    return f"Regen zu {_r(p)} %" if lang == "de" else f"{_r(p)} % chance of rain"
+def _city(ctx) -> str:
+    city = ctx.get("city") if isinstance(ctx, dict) else None
+    return city.strip()[:80] if isinstance(city, str) and city.strip() else ""
 
 
-def _range_text(lo, hi, unit, to):
-    if lo is not None and hi is not None:
-        return f"{_r(lo)} {to} {_r(hi)} {unit}"
-    v = hi if hi is not None else lo
-    return None if v is None else f"{_r(v)} {unit}"
-
-
-def _forecast_sentence(d, label, lang, unit):
-    """"Morgen leichter Regen, 3 bis 8 °C, Regen zu 70 %." (rain only from RAIN_MENTION_PCT)."""
-    w = WA[lang]
-    bits = []
-    c = cond_text(d["cond"], lang) if isinstance(d.get("cond"), str) and d["cond"].strip() else None
-    if c:
-        bits.append(c)
-    rng = _range_text(_num(d.get("lo")), _num(d.get("hi")), unit, w["to"])
-    if rng:
-        bits.append(rng)
-    p = _num(d.get("precip"))
-    if p is not None and p >= RAIN_MENTION_PCT:
-        bits.append(_rain_clause(p, lang))
-    return f"{label} " + ", ".join(bits) + "." if bits else None
-
-
-def _rain_sentence(d, label, lang):
-    """"Morgen regnet es wahrscheinlich, Regen zu 70 %." or the unlikely form; None without precip."""
-    p = _num(d.get("precip")) if isinstance(d, dict) else None
-    if p is None:
+def _phrase(cond, lang, city):
+    """Verb phrase for a board condition, e.g. "ist es in Wien klar" or "it will be clear"; None if no cond."""
+    if not isinstance(cond, str) or not cond.strip():
         return None
-    likely = p >= RAIN_MENTION_PCT
+    c = cond.strip()[:80]
     if lang == "de":
-        verb = "regnet es wahrscheinlich, Regen zu" if likely else "regnet es eher nicht, Regen zu"
-        return f"{label} {verb} {_r(p)} %."
-    return f"{label} rain is {'likely' if likely else 'unlikely'}, {_r(p)} % chance."
+        return WEATHER_DE_PHRASE.get(c, "ist es{in} " + c).replace("{in}", f" in {city}" if city else "")
+    return WEATHER_EN_PHRASE.get(c, "it will be " + c.lower())
+
+
+def _mapped(cond, lang) -> bool:
+    """True when the board condition has a phrase in the answer language."""
+    table = WEATHER_DE_PHRASE if lang == "de" else WEATHER_EN_PHRASE
+    return cond.strip()[:80] in table
 
 
 def _text_day(weather, day):
@@ -704,51 +759,96 @@ def _text_day(weather, day):
     return v.strip()[:80] if isinstance(v, str) and v.strip() else None
 
 
-def _now_today_sentence(weather, lang, unit):
-    """"Jetzt bewölkt, 4 °C, heute 2 bis 6 °C." or "Heute bewölkt, 2 bis 6 °C." (today only).
-    String-valued days: "Jetzt: 3 °C cloudy."."""
+def _temps(d, lang, unit):
+    """Temperature clause with a leading comma, or "" when the day has no temperature."""
+    hi, lo = _num(d.get("hi")), _num(d.get("lo"))
+    if lang == "de":
+        if hi is not None and lo is not None:
+            return (f", mit einer Höchsttemperatur von {_r(hi)} und einer Tiefsttemperatur von "
+                    f"{_r(lo)} {unit}")
+        if hi is not None:
+            return f", mit einer Höchsttemperatur von {_r(hi)} {unit}"
+        if lo is not None:
+            return f", mit einer Tiefsttemperatur von {_r(lo)} {unit}"
+        return ""
+    if hi is not None and lo is not None:
+        return f", with a high of {_r(hi)} and a low of {_r(lo)} {unit}"
+    if hi is not None:
+        return f", with a high of {_r(hi)} {unit}"
+    if lo is not None:
+        return f", with a low of {_r(lo)} {unit}"
+    return ""
+
+
+def _rain_note(p, lang):
+    """Second sentence from RAIN_MENTION_PCT on; empty below it or without precip."""
+    if p is None or p < RAIN_MENTION_PCT:
+        return ""
+    if lang == "de":
+        return f" Die Niederschlagswahrscheinlichkeit liegt bei {_r(p)} %."
+    return f" There's a {_r(p)} % chance of rain."
+
+
+def _day_sentence(d, day, lang, city, unit, fallback_cond=None):
+    """Sentence for "today" or "tomorrow" from one day dict; the condition falls back to fallback_cond.
+    None when the day has neither a condition nor a temperature."""
     w = WA[lang]
-    now_text = _text_day(weather, "now")
-    now = None if now_text else _day_fields(weather, "now")
-    today_text = _text_day(weather, "today")
-    today = weather.get("today") if isinstance(weather.get("today"), dict) else None
-    now_bits = []
-    if now:
-        if isinstance(now.get("cond"), str) and now["cond"].strip():
-            now_bits.append(cond_text(now["cond"], lang))
-        t = _num(now.get("temp"))
-        if t is not None:
-            now_bits.append(f"{_r(t)} {unit}")
-    if now_text or now_bits:
-        head = f"{w['now']}: {now_text}" if now_text else f"{w['now']} " + ", ".join(now_bits)
-        if today_text:
-            return f"{head}, {w['today_lc']}: {today_text}."
-        tail = []
-        if today:
-            rng = _range_text(_num(today.get("lo")), _num(today.get("hi")), unit, w["to"])
-            if rng:
-                tail.append(rng)
-            p = _num(today.get("precip"))
-            if p is not None and p >= RAIN_MENTION_PCT:
-                tail.append(_rain_clause(p, lang))
-        if tail:
-            return f"{head}, {w['today_lc']} " + ", ".join(tail) + "."
-        return head + "."
-    if today_text:
-        return f"{w['today']}: {today_text}."
-    if today:
-        bits = []
-        if isinstance(today.get("cond"), str) and today["cond"].strip():
-            bits.append(cond_text(today["cond"], lang))
-        rng = _range_text(_num(today.get("lo")), _num(today.get("hi")), unit, w["to"])
-        if rng:
-            bits.append(rng)
-        p = _num(today.get("precip"))
-        if p is not None and p >= RAIN_MENTION_PCT:
-            bits.append(_rain_clause(p, lang))
-        if bits:
-            return f"{w['today']} " + ", ".join(bits) + "."
-    return None
+    cond = d.get("cond") if isinstance(d.get("cond"), str) and d["cond"].strip() else fallback_cond
+    temps = _temps(d, lang, unit)
+    label = w[day]
+    if isinstance(cond, str) and cond.strip() and not _mapped(cond, lang):
+        # Unmapped condition: the word as sent, after the day label.
+        return f"{label}: {cond.strip()[:80]}{temps}.{_rain_note(_num(d.get('precip')), lang)}"
+    phrase = _phrase(cond, lang, city)
+    if phrase is None and not temps:
+        return None
+    if lang == "de":
+        where = label if phrase else f"{label} in {city}" if city else label
+        head = f"{label} {phrase}" if phrase else where
+    else:
+        where = f"In {city} {w[day + '_lc']}" if city else label
+        head = f"{where} {phrase}" if phrase else where
+    return f"{head}{temps}.{_rain_note(_num(d.get('precip')), lang)}"
+
+
+def _now_sentence(now, lang, unit, city):
+    """"Gerade ist es in Wien klar, bei 4 °C." / "Right now it's clear in Wien at 4 °C."; None if empty."""
+    t = _num(now.get("temp"))
+    cond = now.get("cond") if isinstance(now.get("cond"), str) and now["cond"].strip() else None
+    if lang == "de":
+        phrase = _phrase(cond, "de", city)
+        if phrase is None and t is None:
+            return None
+        head = f"Gerade {phrase}" if phrase else (f"Gerade in {city}" if city else "Gerade")
+        return f"{head}, bei {_r(t)} {unit}." if t is not None else f"{head}."
+    if cond is None and t is None:
+        return None
+    parts = ["Right now"]
+    if cond is not None:
+        c = cond.strip()[:80]
+        parts.append(WEATHER_EN_NOW.get(c, "it's " + c.lower()))
+    if city:
+        parts.append(f"in {city}")
+    text = " ".join(parts)
+    if t is not None:
+        text += f" at {_r(t)} {unit}"
+    return text + "."
+
+
+def _rain_answer(d, day, lang):
+    """Yes/no rain answer from the day's precip; None without precip."""
+    p = _num(d.get("precip")) if isinstance(d, dict) else None
+    if p is None:
+        return None
+    likely = p >= RAIN_MENTION_PCT
+    lc = WA[lang][day + "_lc"]
+    if lang == "de":
+        yes_no = "Ja" if likely else "Nein"
+        verb = "wird es wahrscheinlich regnen" if likely else "wird es nicht regnen"
+        return f"{yes_no}, {lc} {verb}. Die Niederschlagswahrscheinlichkeit liegt bei {_r(p)} %."
+    if likely:
+        return f"Yes, it will probably rain {lc}. There's a {_r(p)} % chance of rain."
+    return f"No, it won't rain {lc}. There's a {_r(p)} % chance of rain."
 
 
 def weather_answer(ctx, lang, question) -> str:
@@ -758,6 +858,7 @@ def weather_answer(ctx, lang, question) -> str:
     lang = "de" if lang == "de" else "en"
     w = WA[lang]
     weather = ctx["weather"]
+    city = _city(ctx)
     unit = "°F" if ctx.get("units") == "imperial" else "°C"
     days = question_days(question, ctx)
     if days is None:
@@ -769,15 +870,32 @@ def weather_answer(ctx, lang, question) -> str:
         if not isinstance(d, dict):
             return MISSING_WEATHER[lang]
         if wants_rain(question):
-            s = _rain_sentence(d, w["tomorrow"], lang)
+            s = _rain_answer(d, "tomorrow", lang)
             if s:
                 return s
-        return _forecast_sentence(d, w["tomorrow"], lang, unit) or MISSING_WEATHER[lang]
-    if wants_rain(question) and isinstance(weather.get("today"), dict):
-        s = _rain_sentence(weather["today"], w["today"], lang)
+        return _day_sentence(d, "tomorrow", lang, city, unit) or MISSING_WEATHER[lang]
+    today = weather.get("today")
+    if wants_rain(question) and isinstance(today, dict):
+        s = _rain_answer(today, "today", lang)
         if s:
             return s
-    return _now_today_sentence(weather, lang, unit) or MISSING_WEATHER[lang]
+    today_text = _text_day(weather, "today")
+    if today_text:
+        return f"{w['today']}: {today_text}."
+    now = _day_fields(weather, "now")
+    if isinstance(today, dict):
+        s = _day_sentence(today, "today", lang, city, unit,
+                          fallback_cond=now.get("cond") if now else None)
+        if s:
+            return s
+    now_text = _text_day(weather, "now")
+    if now_text:
+        return f"{w['now']}: {now_text}."
+    if now:
+        s = _now_sentence(now, lang, unit, city)
+        if s:
+            return s
+    return MISSING_WEATHER[lang]
 
 
 def run_tool(name, args, ctx=None, lang="en"):
