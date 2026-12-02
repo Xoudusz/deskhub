@@ -863,51 +863,51 @@ def test_is_weather_question_false_positives(text):
 
 
 def test_weather_answer_today_and_tomorrow_de_en():
-    assert dv.weather_answer(BOARD_CTX, "de", "Wie ist das Wetter?") == "Jetzt bewölkt, 4 °C, heute 2 bis 6 °C."
-    assert dv.weather_answer(BOARD_CTX, "en", "What's the weather?") == "Now overcast, 4 °C, today 2 to 6 °C."
+    assert dv.weather_answer(BOARD_CTX, "de", "Wie ist das Wetter?") == "Heute ist es bewölkt, mit einer Höchsttemperatur von 6 und einer Tiefsttemperatur von 2 °C."
+    assert dv.weather_answer(BOARD_CTX, "en", "What's the weather?") == "Today it will be overcast, with a high of 6 and a low of 2 °C."
     assert dv.weather_answer(BOARD_CTX, "de", "Wie wird das Wetter morgen?") == \
-        "Morgen leichter Regen, 3 bis 8 °C, Regen zu 70 %."
+        "Morgen regnet es leicht, mit einer Höchsttemperatur von 8 und einer Tiefsttemperatur von 3 °C. Die Niederschlagswahrscheinlichkeit liegt bei 70 %."
     assert dv.weather_answer(BOARD_CTX, "en", "What's the weather tomorrow?") == \
-        "Tomorrow light rain, 3 to 8 °C, 70 % chance of rain."
+        "Tomorrow there will be light rain, with a high of 8 and a low of 3 °C. There's a 70 % chance of rain."
 
 
 def test_weather_answer_rain_likely_and_unlikely():
-    assert dv.weather_answer(BOARD_CTX, "de", "Regnet es morgen?") == "Morgen regnet es wahrscheinlich, Regen zu 70 %."
-    assert dv.weather_answer(BOARD_CTX, "en", "Will it rain tomorrow?") == "Tomorrow rain is likely, 70 % chance."
-    assert dv.weather_answer(BOARD_CTX, "de", "Regnet es heute?") == "Heute regnet es eher nicht, Regen zu 20 %."
-    assert dv.weather_answer(BOARD_CTX, "en", "Will it rain today?") == "Today rain is unlikely, 20 % chance."
+    assert dv.weather_answer(BOARD_CTX, "de", "Regnet es morgen?") == "Ja, morgen wird es wahrscheinlich regnen. Die Niederschlagswahrscheinlichkeit liegt bei 70 %."
+    assert dv.weather_answer(BOARD_CTX, "en", "Will it rain tomorrow?") == "Yes, it will probably rain tomorrow. There's a 70 % chance of rain."
+    assert dv.weather_answer(BOARD_CTX, "de", "Regnet es heute?") == "Nein, heute wird es nicht regnen. Die Niederschlagswahrscheinlichkeit liegt bei 20 %."
+    assert dv.weather_answer(BOARD_CTX, "en", "Will it rain today?") == "No, it won't rain today. There's a 20 % chance of rain."
 
 
 def test_weather_answer_rain_without_precip_falls_back_to_day_sentence():
     ctx = {"weather": {"tomorrow": {"hi": 8, "lo": 3, "cond": "Light rain"}}}
-    assert dv.weather_answer(ctx, "de", "Regnet es morgen?") == "Morgen leichter Regen, 3 bis 8 °C."
+    assert dv.weather_answer(ctx, "de", "Regnet es morgen?") == "Morgen regnet es leicht, mit einer Höchsttemperatur von 8 und einer Tiefsttemperatur von 3 °C."
 
 
 def test_weather_answer_missing_day_and_today_only():
     ctx = {"weather": {"today": {"hi": 6, "lo": 2, "cond": "Overcast"}}}
     assert dv.weather_answer(ctx, "de", "Wie wird das Wetter morgen?") == "Dafür habe ich keine Wetterdaten."
     assert dv.weather_answer(ctx, "en", "What's the weather tomorrow?") == "I don't have weather data for that."
-    assert dv.weather_answer(ctx, "de", "Wie ist das Wetter heute?") == "Heute bewölkt, 2 bis 6 °C."
+    assert dv.weather_answer(ctx, "de", "Wie ist das Wetter heute?") == "Heute ist es bewölkt, mit einer Höchsttemperatur von 6 und einer Tiefsttemperatur von 2 °C."
 
 
 def test_weather_answer_imperial():
     ctx = {"units": "imperial", "weather": {"tomorrow": {"hi": 46, "lo": 37, "cond": "Light rain", "precip": 0}}}
-    assert dv.weather_answer(ctx, "en", "What's the weather tomorrow?") == "Tomorrow light rain, 37 to 46 °F."
-    assert dv.weather_answer(ctx, "de", "Wie wird das Wetter morgen?") == "Morgen leichter Regen, 37 bis 46 °F."
+    assert dv.weather_answer(ctx, "en", "What's the weather tomorrow?") == "Tomorrow there will be light rain, with a high of 46 and a low of 37 °F."
+    assert dv.weather_answer(ctx, "de", "Wie wird das Wetter morgen?") == "Morgen regnet es leicht, mit einer Höchsttemperatur von 46 und einer Tiefsttemperatur von 37 °F."
 
 
 def test_answer_weather_no_llm_memory_and_speech(answer_env):
     tts = FakeTts()
     srv, fo = answer_env([say("Ein Mutex ist ein Schloss.")], tts=tts)
     code, body = ask(srv, "Wie wird das Wetter morgen?", "de", BOARD_CTX)
-    assert code == 200 and body["answer"] == "Morgen leichter Regen, 3 bis 8 °C, Regen zu 70 %."
+    assert code == 200 and body["answer"] == "Morgen regnet es leicht, mit einer Höchsttemperatur von 8 und einer Tiefsttemperatur von 3 °C. Die Niederschlagswahrscheinlichkeit liegt bei 70 %."
     assert body["timer_seconds"] is None and body["audio_b64"] is not None
     assert fo.calls == []  # no Ollama call
-    assert tts.calls[-1][0] == "Morgen leichter Regen, 3 bis 8 Grad, Regen zu 70 Prozent."
+    assert tts.calls[-1][0] == "Morgen regnet es leicht, mit einer Höchsttemperatur von 8 und einer Tiefsttemperatur von 3 Grad. Die Niederschlagswahrscheinlichkeit liegt bei 70 Prozent."
     code, _body = ask(srv, "Erklär mir einen Mutex.", "de")  # memory holds the weather turn
     msgs = fo.calls[0]["messages"]
     assert {"role": "user", "content": "Wie wird das Wetter morgen?"} in msgs
-    assert {"role": "assistant", "content": "Morgen leichter Regen, 3 bis 8 °C, Regen zu 70 %."} in msgs
+    assert {"role": "assistant", "content": "Morgen regnet es leicht, mit einer Höchsttemperatur von 8 und einer Tiefsttemperatur von 3 °C. Die Niederschlagswahrscheinlichkeit liegt bei 70 %."} in msgs
 
 
 def test_answer_weather_without_context_uses_llm(answer_env):
@@ -935,11 +935,11 @@ def test_unknown_day_gets_missing_sentence(lang, q):
 def test_weekday_from_board_maps_today_and_tomorrow():
     # Board says Wednesday: Mittwoch is today, Donnerstag (Thursday) is tomorrow.
     assert dv.weather_answer(CTX_WED, "de", "Wie wird das Wetter am Mittwoch?") == \
-        "Jetzt bewölkt, 4 °C, heute 2 bis 6 °C."
+        "Heute ist es bewölkt, mit einer Höchsttemperatur von 6 und einer Tiefsttemperatur von 2 °C."
     assert dv.weather_answer(CTX_WED, "de", "Wie wird das Wetter am Donnerstag?") == \
-        "Morgen leichter Regen, 3 bis 8 °C, Regen zu 70 %."
+        "Morgen regnet es leicht, mit einer Höchsttemperatur von 8 und einer Tiefsttemperatur von 3 °C. Die Niederschlagswahrscheinlichkeit liegt bei 70 %."
     assert dv.weather_answer(CTX_WED, "en", "Will it be sunny on Thursday?") == \
-        "Tomorrow light rain, 3 to 8 °C, 70 % chance of rain."
+        "Tomorrow there will be light rain, with a high of 8 and a low of 3 °C. There's a 70 % chance of rain."
     assert dv.question_days("Wetter am Mittwoch?", CTX_WED) == ("today",)
     assert dv.question_days("Wetter am Donnerstag?", CTX_WED) == ("tomorrow",)
 
@@ -951,9 +951,9 @@ def test_weekday_without_board_weekday_is_unknown():
 def test_am_morgen_and_heute_morgen_are_today_not_tomorrow():
     assert dv.question_days("Wie wird das Wetter am Morgen?") == ("now", "today")
     assert dv.weather_answer(BOARD_CTX, "de", "Wie wird das Wetter am Morgen?") == \
-        "Jetzt bewölkt, 4 °C, heute 2 bis 6 °C."
+        "Heute ist es bewölkt, mit einer Höchsttemperatur von 6 und einer Tiefsttemperatur von 2 °C."
     assert dv.weather_answer(BOARD_CTX, "de", "Wie war es heute Morgen?") == \
-        "Jetzt bewölkt, 4 °C, heute 2 bis 6 °C."
+        "Heute ist es bewölkt, mit einer Höchsttemperatur von 6 und einer Tiefsttemperatur von 2 °C."
 
 
 def test_string_valued_days_used_as_is():
@@ -1504,3 +1504,66 @@ def test_answer_tts_deadline_skips_audio_and_frees_lock(answer_env, monkeypatch,
         assert not srv.answer_lock.locked()
     finally:
         release.set()
+
+
+def test_weather_phrase_maps_cover_every_firmware_string():
+    import pathlib
+    import re
+
+    src = pathlib.Path(__file__).resolve().parents[2] / "firmware" / "main" / "weather_data.c"
+    text = src.read_text(encoding="utf-8")
+    body = text.split("const char *weather_text(int code)", 1)[1].split("\n}\n", 1)[0]
+    firmware = re.findall(r'return "([^"]+)";', body)
+    assert len(firmware) >= 20
+    assert [s for s in firmware if s not in dv.WEATHER_DE_PHRASE] == []
+    assert [s for s in firmware if s not in dv.WEATHER_EN_PHRASE] == []
+    assert dv.WEATHER_DE_PHRASE["Light rain"] == "regnet es{in} leicht"
+    assert dv.WEATHER_EN_PHRASE["Clear"] == "it will be clear"
+    assert [s for s in firmware if s not in dv.WEATHER_EN_NOW] == []
+    assert dv.WEATHER_EN_NOW["Rain"] == "it's raining"
+
+
+def test_weather_answer_only_now_de_en():
+    ctx = {"city": "Wien", "weather": {"now": {"cond": "Clear", "temp": 4}}}
+    assert dv.weather_answer(ctx, "de", "Wie ist das Wetter?") == "Gerade ist es in Wien klar, bei 4 °C."
+    assert dv.weather_answer(ctx, "en", "What's the weather?") == "Right now it's clear in Wien at 4 °C."
+    ctx = {"city": "Wien", "weather": {"now": {"cond": "Rain", "temp": 4}}}
+    assert dv.weather_answer(ctx, "en", "What's the weather?") == "Right now it's raining in Wien at 4 °C."
+    ctx = {"city": "Wien", "weather": {"now": {"cond": "Thunderstorm", "temp": 4}}}
+    assert dv.weather_answer(ctx, "en", "What's the weather?") == \
+        "Right now there are thunderstorms in Wien at 4 °C."
+
+
+def test_weather_answer_today_fallback_cond_and_one_temperature():
+    ctx = {"city": "Wien", "weather": {"now": {"cond": "Overcast", "temp": 4},
+                                       "today": {"hi": 6, "lo": 2}}}
+    assert dv.weather_answer(ctx, "de", "Wie ist das Wetter?") == \
+        "Heute ist es in Wien bewölkt, mit einer Höchsttemperatur von 6 und einer Tiefsttemperatur von 2 °C."
+    ctx = {"city": "Wien", "weather": {"today": {"hi": 6, "cond": "Clear"}}}
+    assert dv.weather_answer(ctx, "de", "Wie ist das Wetter heute?") == \
+        "Heute ist es in Wien klar, mit einer Höchsttemperatur von 6 °C."
+    assert dv.weather_answer(ctx, "en", "What's the weather today?") == \
+        "In Wien today it will be clear, with a high of 6 °C."
+
+
+def test_weather_answer_city_in_tomorrow_en():
+    ctx = {"city": "Wien", "weather": {"tomorrow": {"hi": 8, "lo": 3, "cond": "Light rain"}}}
+    assert dv.weather_answer(ctx, "en", "What's the weather tomorrow?") == \
+        "In Wien tomorrow there will be light rain, with a high of 8 and a low of 3 °C."
+
+
+def test_weather_answer_unknown_cond_and_missing_fields():
+    ctx = {"weather": {"tomorrow": {"hi": 8, "lo": 3, "cond": "Mystery sky"}}}
+    assert dv.weather_answer(ctx, "de", "Wie wird das Wetter morgen?") == \
+        "Morgen: Mystery sky, mit einer Höchsttemperatur von 8 und einer Tiefsttemperatur von 3 °C."
+    assert dv.weather_answer(ctx, "en", "What's the weather tomorrow?") == \
+        "Tomorrow: Mystery sky, with a high of 8 and a low of 3 °C."
+    ctx = {"weather": {"today": {"hi": 6, "cond": "Mystery sky"}}}
+    assert dv.weather_answer(ctx, "de", "Wie ist das Wetter heute?") == \
+        "Heute: Mystery sky, mit einer Höchsttemperatur von 6 °C."
+    assert dv.weather_answer({"weather": {"tomorrow": {"cond": "Rain"}}}, "de",
+                             "Wie wird das Wetter morgen?") == "Morgen regnet es."
+    assert dv.weather_answer({"weather": {"tomorrow": {"cond": "Rain"}}}, "en",
+                             "What's the weather tomorrow?") == "Tomorrow there will be rain."
+    assert dv.weather_answer({"weather": {"tomorrow": {"precip": 70}}}, "de",
+                             "Wie wird das Wetter morgen?") == "Dafür habe ich keine Wetterdaten."
