@@ -9,6 +9,7 @@ User=deskhub-voice
 EnvironmentFile=/etc/deskhub-relay.env
 Environment=DESKHUB_VOICE_BIND=0.0.0.0:8792
 Environment=HF_HOME=/opt/deskhub-voice/models
+Environment=HF_HUB_OFFLINE=1
 ExecStart=/opt/deskhub-voice/venv/bin/python /opt/deskhub-voice/deskhub_voice.py
 Restart=on-failure
 NoNewPrivileges=true

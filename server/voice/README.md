@@ -1,6 +1,6 @@
 # deskhub voice service
 
-Small HTTP service that turns a short German or English recording into text (faster-whisper, CPU, `small` model; optionally whisper.cpp on an NVIDIA GPU, see [GPU (whisper.cpp)](#gpu-whispercpp)). The PC app POSTs raw PCM and shows the text on the board. It can also answer the question with a local Ollama model and speak the answer with Piper, see [Answers](#answers-ollama--piper).
+Small HTTP service that turns a short German or English recording into text (faster-whisper, CPU, `small` model; optionally whisper.cpp on an NVIDIA GPU, see [GPU (whisper.cpp)](#gpu-whispercpp)). The PC app POSTs raw PCM and shows the text on the board. It can also answer the question with a local Ollama model and speak the answer with Supertonic (German) or Piper (English), see [Answers](#answers-ollama--piper).
 
 LAN only, plain HTTP, same trust level as the deskhub relay. Do not expose it to the internet. Requests need the relay token as a Bearer token.
 
@@ -39,7 +39,7 @@ curl -s -X POST http://SERVER:8792/v1/transcribe \
   - `401 {"error":"unauthorized"}`, `411`/`400` bad Content-Length, `413` too large
   - `503 {"error":"busy"}` while another transcription runs
   - `500 {"error":"transcription failed"}`
-- `POST /v1/answer`: JSON body `{"text": "...", "language": "de", "context": {...} | null}`, max 16 KiB, same Bearer auth. `context` is what the board knows: `now`, `weekday`, `city` (put into the system prompt) and `weather` with keys `now`/`today`/`tomorrow` (read by the `get_weather` tool).
+- `POST /v1/answer`: JSON body `{"text": "...", "language": "de", "context": {...} | null}`, max 16 KiB, same Bearer auth. `context` is what the board knows: `now`, `weekday`, `city` (put into the system prompt) and `weather` (`temp`, `feels`, `cond`, `wind` at the top level for now; `today`/`tomorrow` with `hi`, `lo`, `cond`, `precip`) and `units` (`metric`/`imperial`). The weather goes into the system prompt as plain lines.
   - `200 {"answer": "...", "language": "de", "timer_seconds": 120 | null, "audio_b64": "..." | null}`. `audio_b64` is raw s16le mono 16 kHz PCM, base64, at most 15 s; `null` when speech synthesis failed. `timer_seconds` is set when the model started a timer (1 to 86400 s).
   - `400` bad JSON or empty text, `401`, `411`/`413` as above (413 above 16 KiB)
   - `502 {"error":"llm unavailable"}` when Ollama is down, times out or replies badly. The whole answer has a 40 s budget (the app waits 45 s): each Ollama round gets what is left (at most 30 s), and speech is skipped (`audio_b64` null) when under 3 s remain
@@ -67,19 +67,32 @@ Privacy: debug recordings are off by default. When `DESKHUB_VOICE_DEBUG_DIR` is 
 | `DESKHUB_VOICE_OLLAMA_URL` | `http://127.0.0.1:11434` | Ollama base URL |
 | `DESKHUB_VOICE_LLM` | `qwen2.5:3b` | Ollama chat model (needs tool support) |
 | `DESKHUB_VOICE_OLLAMA_KEEP_ALIVE` | `30m` | how long Ollama keeps the model loaded after a request |
-| `DESKHUB_VOICE_PIPER_DIR` | `/var/lib/deskhub-voice/piper` | folder with the Piper voices `de_DE-thorsten-medium.onnx(.json)` and `en_US-lessac-medium.onnx(.json)` |
+| `DESKHUB_VOICE_PIPER_DIR` | `/var/lib/deskhub-voice/piper` | folder with the Piper voices `en_US-lessac-high.onnx(.json)` and, when German uses Piper, `de_DE-kerstin-medium.onnx(.json)` |
+| `DESKHUB_VOICE_DE_ENGINE` | `supertonic` | German voice engine: `supertonic` or `piper` (any other value falls back to `supertonic`) |
+| `DESKHUB_VOICE_DE_VOICE` | `F1` (supertonic) / `de_DE-kerstin-medium` (piper) | German voice: a Supertonic style name such as `F1`, `F2`, `M1`, or a Piper voice name |
+| `DESKHUB_VOICE_SUPERTONIC_DIR` | `/var/lib/deskhub-voice/supertonic` | Supertonic 3 model folder (`onnx/`, `voice_styles/`), read only |
 | `HF_HOME` | - | model download cache |
 
 ## Answers (Ollama + Piper)
 
-`POST /v1/answer` sends the question to a local Ollama chat model (`/api/chat`, temperature 0.3, at most 120 tokens, 2048 context). The system prompt asks for one or two short sentences in the question's language (German for `de`, English otherwise), no markdown, and to admit when it is unsure. Two tools:
+`POST /v1/answer` sends the question to a local Ollama chat model (`/api/chat`, temperature 0.3, at most 120 tokens, 2048 context). The system prompt asks for one or two short sentences in the question's language (German for `de`, English otherwise), no markdown, and to admit when it is unsure. One tool:
 
 - `start_timer{seconds}`: starts a timer on the board (1 to 86400 s; other values are refused to the model).
-- `get_weather{day: now|today|tomorrow}`: answered from the board's `context.weather`, never invented.
+- Weather is not a tool. A weather question (keyword match, see `is_weather_question`) with board weather in `context` gets a fixed sentence built from the board data, with no Ollama call (for example `Morgen leichter Regen, 3 bis 8 °C, Regen zu 70 %.`). If the asked day has no data it says so; that includes übermorgen, weekend, next week, and weekdays other than today or tomorrow (the board's weekday is used to tell which). Other questions get the weather lines (`Wetter jetzt: ...` and the like) in the system prompt, and the model answers only from those lines.
 
-After a tool call the model gets one more round without tools to word the answer. The last 3 questions and answers are kept in RAM for 5 minutes, so follow-ups like "Und von Neuseeland?" work; a question under 3 words reuses the previous turn's language. Nothing is written to disk. At start the service loads the model in the background so the first question is fast.
+After a tool call the model gets one more round without tools to word the answer. The last 3 questions and answers are kept in RAM for 5 minutes, so follow-ups like "Und von Neuseeland?" work; a question under 3 words reuses the previous turn's language. Nothing is written to disk. At start the service loads the model in the background so the first question is fast. The German and English voices are loaded the same way (`warm_tts`): a question in the first seconds after start may wait until its voice has finished loading.
 
-The answer is spoken by Piper (`de` -> thorsten, anything else -> lessac), resampled to 16 kHz and capped at 15 s.
+### Voices
+
+| Language | Engine | Voice | Notes |
+|---|---|---|---|
+| `de` (default) | Supertonic 3 (`supertonic==1.3.1`) | `F1` | local ONNX, CPU, 44.1 kHz |
+| `de` (`DESKHUB_VOICE_DE_ENGINE=piper`) | Piper | `de_DE-kerstin-medium` | fallback, no Supertonic needed |
+| `en` and everything else | Piper | `en_US-lessac-high` | |
+
+Every answer is resampled to 16 kHz (bandlimited FFT), peak-normalized to -6 dBFS (0.5) so all voices sit at the same level, and capped at 15 s. Silence stays silent. Supertonic German speech is split at sentence ends and commas (not inside numbers or after abbreviations such as "z. B."), each piece's own lead and trail silence is trimmed to 20 ms, and the pauses between pieces are 0.15 s after a sentence end and 0.06 s after a comma (no pause at the end). Pieces under three words join the next one. A synth that the deadline gave up on stops at the next piece; units and ranges are spelled out ("3 bis 8 Grad", "minus 3 Grad").
+
+German weather lines use German condition words (for example `Overcast` -> `bewölkt`, `Storm with hail` -> `Gewitter mit Hagel`); unknown words are passed on unchanged. Values come from the board already in the user's units (°F and mph when imperial).
 
 A 3B model gets facts wrong sometimes; the prompt tells it to say when it is unsure, but check anything important.
 
@@ -90,14 +103,25 @@ ollama pull qwen2.5:3b
 P=/var/lib/deskhub-voice/piper
 H=https://huggingface.co/rhasspy/piper-voices/resolve/main
 mkdir -p $P
-for v in de/de_DE/thorsten/medium/de_DE-thorsten-medium en/en_US/lessac/medium/en_US-lessac-medium; do
-  curl -sfL $H/$v.onnx -o $P/$(basename $v).onnx
-  curl -sfL $H/$v.onnx.json -o $P/$(basename $v).onnx.json
-done
+curl -sfL $H/de/de_DE/kerstin/medium/de_DE-kerstin-medium.onnx -o $P/de_DE-kerstin-medium.onnx
+curl -sfL $H/de/de_DE/kerstin/medium/de_DE-kerstin-medium.onnx.json -o $P/de_DE-kerstin-medium.onnx.json
+curl -sfL https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/lessac/high/en_US-lessac-high.onnx -o $P/en_US-lessac-high.onnx
+curl -sfL https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/lessac/high/en_US-lessac-high.onnx.json -o $P/en_US-lessac-high.onnx.json
 chown -R deskhub-voice: $P
-/opt/deskhub-voice/venv/bin/pip install -r requirements.txt   # adds piper-tts
+
+# Supertonic 3 weights (~400 MB), pinned revision; only the files the service loads
+S=/var/lib/deskhub-voice/supertonic
+/opt/deskhub-voice/venv/bin/python -c "
+from huggingface_hub import snapshot_download
+snapshot_download(repo_id='Supertone/supertonic-3', revision='724fb5abbf5502583fb520898d45929e62f02c0b',
+    local_dir='$S', allow_patterns=['onnx/*', 'voice_styles/F1.json'])"
+chown -R deskhub-voice: $S
+
+/opt/deskhub-voice/venv/bin/pip install -r requirements.txt   # adds piper-tts and supertonic
 systemctl restart deskhub-voice
 ```
+
+The service never downloads Supertonic files itself: it needs `onnx/{duration_predictor,text_encoder,vector_estimator,vocoder}.onnx`, `onnx/tts.json`, `onnx/unicode_indexer.json` and `voice_styles/<voice>.json` in `DESKHUB_VOICE_SUPERTONIC_DIR`. If one is missing the German answer is spoken as `audio_b64: null` and the log names the error type.
 
 The unit starts after `ollama.service` when it exists; Ollama is not required (answers return 502 while it is down).
 

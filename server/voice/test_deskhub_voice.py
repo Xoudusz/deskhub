@@ -568,7 +568,7 @@ class FakeTts:
         self.secs, self.rate, self.fail = secs, rate, fail
         self.calls = []
 
-    def synthesize(self, text, lang, lock_timeout=None):
+    def synthesize(self, text, lang, lock_timeout=None, cancel=None):
         self.calls.append((text, lang))
         if self.fail:
             raise RuntimeError("piper broke")
@@ -642,7 +642,7 @@ def test_answer_plain(answer_env):
     assert c["path"] == "/api/chat" and c["stream"] is False and c["keep_alive"] == "30m"
     assert c["model"] == "qwen2.5:3b"
     assert c["options"] == {"temperature": 0.3, "num_predict": 120, "num_ctx": 2048}
-    assert [t["function"]["name"] for t in c["tools"]] == ["start_timer", "get_weather"]
+    assert [t["function"]["name"] for t in c["tools"]] == ["start_timer"]
     sys_prompt = c["messages"][0]["content"]
     assert c["messages"][0]["role"] == "system" and "German" in sys_prompt
     assert "Wien" in sys_prompt and "Tuesday" in sys_prompt and "2026-12-01 10:00" in sys_prompt
@@ -663,21 +663,460 @@ def test_answer_start_timer(answer_env):
     assert tool_msg["role"] == "tool" and json.loads(tool_msg["content"]) == {"ok": True, "seconds": 120}
 
 
-def test_answer_get_weather(answer_env):
+BOARD_CTX = {
+    "units": "metric",
+    "weather": {"temp": 4, "feels": 1, "cond": "Overcast", "hum": 80, "wind": 12,
+                "today": {"hi": 6, "lo": 2, "cond": "Overcast", "precip": 20},
+                "tomorrow": {"hi": 8, "lo": 3, "cond": "Light rain", "precip": 70}},
+}
+
+
+def test_answer_weather_lines_in_prompt(answer_env):
+    srv, fo = answer_env([say("Morgen leichter Regen.")])
+    # Not a weather question (that takes the fixed-sentence path); the prompt still gets tomorrow's line.
+    code, body = ask(srv, "Erklär mir morgen einen Mutex.", "de", BOARD_CTX)
+    assert code == 200 and body["answer"] == "Morgen leichter Regen." and len(fo.calls) == 1
+    sys_prompt = fo.calls[0]["messages"][0]["content"]
+    # Asked about tomorrow: only tomorrow's line, so today's numbers can't leak in.
+    assert "Wetter jetzt" not in sys_prompt and "Wetter heute" not in sys_prompt
+    assert "Wetter morgen: Leichter Regen, 3 bis 8 °C, Regenwahrscheinlichkeit 70 %." in sys_prompt
+    assert "answer only from the weather lines below" in sys_prompt
+    assert "Never say percentages of clouds." in sys_prompt
+    assert [t["function"]["name"] for t in fo.calls[0]["tools"]] == ["start_timer"]
+
+
+def test_answer_weather_string_values_in_prompt(answer_env):
+    srv, fo = answer_env([say("Morgen regnet es."), say("A mutex is a lock.")])
     ctx = {"weather": {"now": "3 °C cloudy", "tomorrow": "5 °C, rain, 80 %"}}
-    srv, fo = answer_env([tool_call("get_weather", {"day": "tomorrow"}), say("Morgen regnet es bei 5 Grad.")])
-    code, body = ask(srv, "Wie wird das Wetter morgen?", "de", ctx)
-    assert code == 200 and body["answer"] == "Morgen regnet es bei 5 Grad." and body["timer_seconds"] is None
-    tool_msg = fo.calls[1]["messages"][-1]
-    assert json.loads(tool_msg["content"]) == {"day": "tomorrow", "weather": "5 °C, rain, 80 %"}
+    code, _body = ask(srv, "Explain a mutex tomorrow.", "en", ctx)
+    assert code == 200
+    sys_prompt = fo.calls[0]["messages"][0]["content"]
+    assert "Weather now" not in sys_prompt   # asked about tomorrow only
+    assert "Weather tomorrow: 5 °C, rain, 80 %" in sys_prompt
+    code, _body = ask(srv, "Explain a mutex.", "en", ctx)
+    sys_prompt = fo.calls[1]["messages"][0]["content"]
+    assert "Weather now: 3 °C cloudy" in sys_prompt and "Weather tomorrow" not in sys_prompt
 
 
-def test_get_weather_missing_and_unknown_tool():
-    assert dv.run_tool("get_weather", {"day": "today"}, {"weather": {"now": "x"}}) == ({"error": "no weather data"}, None)
-    assert dv.run_tool("get_weather", {"day": "now"}, None) == ({"error": "no weather data"}, None)
-    assert "error" in dv.run_tool("get_weather", {"day": "monday"}, {"weather": {"monday": "x"}})[0]
-    res, t = dv.run_tool("delete_everything", {}, None)
+def test_weather_lines_de_metric():
+    assert dv.weather_lines(BOARD_CTX, "de") == [
+        "Wetter jetzt: Bewölkt, 4 °C, gefühlt 1 °C, Wind 12 km/h.",
+        "Wetter heute: Bewölkt, 2 bis 6 °C.",   # 20 % is below RAIN_MENTION_PCT
+        "Wetter morgen: Leichter Regen, 3 bis 8 °C, Regenwahrscheinlichkeit 70 %.",
+    ]
+
+
+def test_weather_lines_en_imperial():
+    ctx = {"units": "imperial", "weather": {
+        "temp": 39, "feels": 34, "cond": "Overcast", "wind": 8,
+        "today": {"hi": 43, "lo": 36, "cond": "Partly cloudy", "precip": 20},
+        "tomorrow": {"hi": 46, "lo": 37, "cond": "Light rain", "precip": 70}}}
+    assert dv.weather_lines(ctx, "en") == [
+        "Weather now: overcast, 39 °F, feels like 34 °F, wind 8 mph.",
+        "Weather today: partly cloudy, 36 to 43 °F.",
+        "Weather tomorrow: light rain, 37 to 46 °F, 70 % chance of rain.",
+    ]
+    # The threshold itself is mentioned.
+    ctx["weather"]["today"]["precip"] = dv.RAIN_MENTION_PCT
+    assert dv.weather_lines(ctx, "en")[1].endswith(f"{dv.RAIN_MENTION_PCT} % chance of rain.")
+
+
+def test_weather_days_for_question():
+    assert dv.weather_days_for("Wie wird das Wetter morgen?") == ("tomorrow",)
+    assert dv.weather_days_for("Will it rain tomorrow?") == ("tomorrow",)
+    assert dv.weather_days_for("Wie ist das Wetter?") == ("now", "today")
+    assert dv.weather_days_for("Guten Morgen, wie ist das Wetter?") == ("now", "today")
+    assert dv.weather_days_for(None) == ("now", "today")
+    lines = dv.weather_lines(BOARD_CTX, "en", ("tomorrow",))
+    assert len(lines) == 1 and lines[0].startswith("Weather tomorrow:")
+
+
+def test_memory_history_same_language_only():
+    mem = dv.Memory(clock=Clock())
+    mem.add("Wie spät ist es?", "Es ist acht.", "de")
+    mem.add("What day is it?", "It is Wednesday.", "en")
+    assert mem.history("en") == [("What day is it?", "It is Wednesday.")]
+    assert mem.history("de") == [("Wie spät ist es?", "Es ist acht.")]
+    assert len(mem.history()) == 2
+
+
+def test_weather_lines_missing_fields_strings_and_unknown_cond():
+    ctx = {"weather": {"today": {"hi": 6}, "tomorrow": "5 °C, rain, 80 %"}}
+    assert dv.weather_lines(ctx, "de") == ["Wetter heute: 6 °C.", "Wetter morgen: 5 °C, rain, 80 %"]
+    long = {"weather": {"today": "x" * 120}}
+    assert dv.weather_lines(long, "en") == ["Weather today: " + "x" * 80]
+    unknown = {"weather": {"now": {"cond": "Mystery sky", "temp": 4}}}
+    assert dv.weather_lines(unknown, "de") == ["Wetter jetzt: Mystery sky, 4 °C."]
+    assert dv.weather_lines(unknown, "en") == ["Weather now: mystery sky, 4 °C."]
+
+
+def test_weather_lines_absent():
+    assert dv.weather_lines({}, "de") == [] and dv.weather_lines(None, "en") == []
+    assert dv.weather_lines({"weather": "x"}, "en") == []
+    assert "Wetter" not in dv.build_system_prompt("de", None)
+
+
+def test_num_rejects_nan_inf_and_bool():
+    assert dv._num(float("nan")) is None and dv._num(float("inf")) is None
+    assert dv._num(True) is None and dv._num(3) == 3.0
+
+
+def test_weather_lines_nan_and_inf_skipped_not_raised():
+    ctx = {"weather": {"temp": float("nan"), "feels": 1,
+                       "today": {"hi": float("inf"), "lo": 2, "cond": "Overcast",
+                                 "precip": float("nan")}}}
+    joined = " ".join(dv.weather_lines(ctx, "de"))
+    assert "nan" not in joined.lower() and "inf" not in joined.lower()
+    assert "gefühlt 1 °C" in joined and "2 °C" in joined
+
+
+def test_weather_days_greetings_are_not_tomorrow():
+    assert dv.weather_days_for("Morgen, wie wird das Wetter heute?") == ("now", "today")
+    assert dv.weather_days_for("Wie war es heute Morgen?") == ("now", "today")
+    assert dv.weather_days_for("Wie war es heute früh?") == ("now", "today")
+    assert dv.weather_days_for("Regnet es morgen?") == ("tomorrow",)
+    assert dv.weather_days_for("Wie wird das Wetter morgen?") == ("tomorrow",)
+
+
+def test_rain_question_includes_low_chance():
+    ctx = {"weather": {"tomorrow": {"hi": 8, "lo": 3, "cond": "Light rain", "precip": 20}}}
+    assert "Regenwahrscheinlichkeit 20 %" in dv.build_system_prompt("de", ctx, "Regnet es morgen?")
+    assert "Regenwahrscheinlichkeit" not in dv.build_system_prompt(
+        "de", ctx, "Wie wird das Wetter morgen?")
+    assert "20 % chance of rain" in dv.build_system_prompt("en", ctx, "Will it rain tomorrow?")
+
+
+@pytest.mark.parametrize("src,want", [
+    ("3 bis 8 °C", "3 bis 8 Grad"),
+    ("Heute 20 %", "Heute 20 Prozent"),
+    ("70% Regen", "70 Prozent Regen"),
+    ("Wind 12 km/h", "Wind 12 Kilometer pro Stunde"),
+    ("Wind 8 mph", "Wind 8 Meilen pro Stunde"),
+    ("Gefühlt -3 °C", "Gefühlt minus 3 Grad"),
+    ("36 °F", "36 Grad Fahrenheit"),
+    ("Bereich 3-8 °C", "Bereich 3 bis 8 Grad"),
+    ("Bereich 3–8 °C", "Bereich 3 bis 8 Grad"),
+    ("Es sind −3 °C", "Es sind minus 3 Grad"),
+    ("Es sind 4  °C", "Es sind 4 Grad"),
+])
+def test_speech_text_de(src, want):
+    assert dv.speech_text(src, "de") == want
+
+
+@pytest.mark.parametrize("src,want", [
+    ("3 to 8 °C", "3 to 8 degrees"),
+    ("20 %", "20 percent"),
+    ("70%", "70 percent"),
+    ("12 km/h", "12 kilometers per hour"),
+    ("8 mph", "8 miles per hour"),
+    ("-3 °C", "minus 3 degrees"),
+    ("39 °F", "39 degrees Fahrenheit"),
+    ("3-8 °C", "3 to 8 degrees"),
+    ("−3 °C", "minus 3 degrees"),
+])
+def test_speech_text_en(src, want):
+    assert dv.speech_text(src, "en") == want
+
+
+def test_answer_tts_spells_units_display_unchanged(answer_env):
+    tts = FakeTts()
+    srv, _fo = answer_env([say("Morgen 3 bis 8 °C, Regenwahrscheinlichkeit 70 %.")], tts=tts)
+    code, body = ask(srv, "Wie wird das Wetter morgen?", "de")
+    assert code == 200 and body["answer"] == "Morgen 3 bis 8 °C, Regenwahrscheinlichkeit 70 %."
+    assert tts.calls[-1][0] == "Morgen 3 bis 8 Grad, Regenwahrscheinlichkeit 70 Prozent."
+    assert body["audio_b64"] is not None
+
+
+def test_warm_tts_both_voices_and_errors_logged_by_type(capsys):
+    tts = FakeTts()
+    dv.warm_tts(tts).join(5)
+    assert tts.calls == [("Hallo.", "de"), ("Hello.", "en")]
+    bad = FakeTts(fail=True)
+    dv.warm_tts(bad).join(5)
+    err = capsys.readouterr().err
+    assert "TTS warm-up failed (de): RuntimeError" in err and "piper broke" not in err
+
+
+@pytest.mark.parametrize("text", [
+    "Wie wird das Wetter morgen?", "Regnet es morgen?", "What's the weather like?",
+    "Will it rain tomorrow?", "Brauche ich einen Schirm?", "Wie viel Grad hat es heute?",
+    "Wie warm wird es morgen?", "Gibt es Gewitter?", "Wird es windig?", "Ist es sonnig?",
+    "Schneit es?", "Gibt es Nebel?", "Hagelschauer heute?", "Will there be a storm?",
+    "Is it windy?", "Is it sunny?", "Forecast for today?", "Is it cold outside?",
+    "Regnet es morgen?", "What's the weather like?", "Wie ist das Wetter?",
+    "Wird es heute Regen?", "Sommerwetter?", "Regen?", "Regnerisch heute?", "Gibt es Regenschirm-Wetter?",
+    "Wie warm ist die Sonne?",  # accepted: documented false positive
+])
+def test_is_weather_question_true(text):
+    assert dv.is_weather_question(text)
+
+
+@pytest.mark.parametrize("text", [
+    "Erklär mir einen Mutex", "Warmwasser im Haus", "Was ist ein Regenbogen?",
+    "Wie spät ist es?", "Set a timer for two minutes",
+    "Wie warm soll Milch sein?", "Wie viel Grad hat ein rechter Winkel?",
+    "Regenbogen", "Erklär mir den Regenbogen heute",
+    "Wie aktualisiere ich Windows?", "Is Windows 11 good?",
+])
+def test_is_weather_question_false_positives(text):
+    assert not dv.is_weather_question(text)
+
+
+def test_weather_answer_today_and_tomorrow_de_en():
+    assert dv.weather_answer(BOARD_CTX, "de", "Wie ist das Wetter?") == "Jetzt bewölkt, 4 °C, heute 2 bis 6 °C."
+    assert dv.weather_answer(BOARD_CTX, "en", "What's the weather?") == "Now overcast, 4 °C, today 2 to 6 °C."
+    assert dv.weather_answer(BOARD_CTX, "de", "Wie wird das Wetter morgen?") == \
+        "Morgen leichter Regen, 3 bis 8 °C, Regen zu 70 %."
+    assert dv.weather_answer(BOARD_CTX, "en", "What's the weather tomorrow?") == \
+        "Tomorrow light rain, 3 to 8 °C, 70 % chance of rain."
+
+
+def test_weather_answer_rain_likely_and_unlikely():
+    assert dv.weather_answer(BOARD_CTX, "de", "Regnet es morgen?") == "Morgen regnet es wahrscheinlich, Regen zu 70 %."
+    assert dv.weather_answer(BOARD_CTX, "en", "Will it rain tomorrow?") == "Tomorrow rain is likely, 70 % chance."
+    assert dv.weather_answer(BOARD_CTX, "de", "Regnet es heute?") == "Heute regnet es eher nicht, Regen zu 20 %."
+    assert dv.weather_answer(BOARD_CTX, "en", "Will it rain today?") == "Today rain is unlikely, 20 % chance."
+
+
+def test_weather_answer_rain_without_precip_falls_back_to_day_sentence():
+    ctx = {"weather": {"tomorrow": {"hi": 8, "lo": 3, "cond": "Light rain"}}}
+    assert dv.weather_answer(ctx, "de", "Regnet es morgen?") == "Morgen leichter Regen, 3 bis 8 °C."
+
+
+def test_weather_answer_missing_day_and_today_only():
+    ctx = {"weather": {"today": {"hi": 6, "lo": 2, "cond": "Overcast"}}}
+    assert dv.weather_answer(ctx, "de", "Wie wird das Wetter morgen?") == "Dafür habe ich keine Wetterdaten."
+    assert dv.weather_answer(ctx, "en", "What's the weather tomorrow?") == "I don't have weather data for that."
+    assert dv.weather_answer(ctx, "de", "Wie ist das Wetter heute?") == "Heute bewölkt, 2 bis 6 °C."
+
+
+def test_weather_answer_imperial():
+    ctx = {"units": "imperial", "weather": {"tomorrow": {"hi": 46, "lo": 37, "cond": "Light rain", "precip": 0}}}
+    assert dv.weather_answer(ctx, "en", "What's the weather tomorrow?") == "Tomorrow light rain, 37 to 46 °F."
+    assert dv.weather_answer(ctx, "de", "Wie wird das Wetter morgen?") == "Morgen leichter Regen, 37 bis 46 °F."
+
+
+def test_answer_weather_no_llm_memory_and_speech(answer_env):
+    tts = FakeTts()
+    srv, fo = answer_env([say("Ein Mutex ist ein Schloss.")], tts=tts)
+    code, body = ask(srv, "Wie wird das Wetter morgen?", "de", BOARD_CTX)
+    assert code == 200 and body["answer"] == "Morgen leichter Regen, 3 bis 8 °C, Regen zu 70 %."
+    assert body["timer_seconds"] is None and body["audio_b64"] is not None
+    assert fo.calls == []  # no Ollama call
+    assert tts.calls[-1][0] == "Morgen leichter Regen, 3 bis 8 Grad, Regen zu 70 Prozent."
+    code, _body = ask(srv, "Erklär mir einen Mutex.", "de")  # memory holds the weather turn
+    msgs = fo.calls[0]["messages"]
+    assert {"role": "user", "content": "Wie wird das Wetter morgen?"} in msgs
+    assert {"role": "assistant", "content": "Morgen leichter Regen, 3 bis 8 °C, Regen zu 70 %."} in msgs
+
+
+def test_answer_weather_without_context_uses_llm(answer_env):
+    srv, fo = answer_env([say("Keine Ahnung.")])
+    code, body = ask(srv, "Wie wird das Wetter morgen?", "de", {"city": "Wien"})
+    assert code == 200 and body["answer"] == "Keine Ahnung." and len(fo.calls) == 1
+
+
+CTX_WED = {**BOARD_CTX, "weekday": "Wednesday"}
+
+
+@pytest.mark.parametrize("lang,q", [
+    ("de", "Wie wird das Wetter übermorgen?"), ("de", "Wie wird es uebermorgen?"),
+    ("en", "What's the weather the day after tomorrow?"),
+    ("de", "Wie wird das Wetter am Wochenende?"), ("en", "Weather for the weekend?"),
+    ("de", "Wie ist das Wetter nächste Woche?"), ("en", "Will it rain next week?"),
+    ("de", "Wetter am Samstag?"), ("de", "Regnet es am Montag?"),
+    ("en", "Will it rain on Saturday?"), ("en", "Weather on Monday?"),
+])
+def test_unknown_day_gets_missing_sentence(lang, q):
+    assert dv.question_days(q, CTX_WED) is None
+    assert dv.weather_answer(CTX_WED, lang, q) == dv.MISSING_WEATHER[lang]
+
+
+def test_weekday_from_board_maps_today_and_tomorrow():
+    # Board says Wednesday: Mittwoch is today, Donnerstag (Thursday) is tomorrow.
+    assert dv.weather_answer(CTX_WED, "de", "Wie wird das Wetter am Mittwoch?") == \
+        "Jetzt bewölkt, 4 °C, heute 2 bis 6 °C."
+    assert dv.weather_answer(CTX_WED, "de", "Wie wird das Wetter am Donnerstag?") == \
+        "Morgen leichter Regen, 3 bis 8 °C, Regen zu 70 %."
+    assert dv.weather_answer(CTX_WED, "en", "Will it be sunny on Thursday?") == \
+        "Tomorrow light rain, 3 to 8 °C, 70 % chance of rain."
+    assert dv.question_days("Wetter am Mittwoch?", CTX_WED) == ("today",)
+    assert dv.question_days("Wetter am Donnerstag?", CTX_WED) == ("tomorrow",)
+
+
+def test_weekday_without_board_weekday_is_unknown():
+    assert dv.question_days("Wetter am Donnerstag?", BOARD_CTX) is None
+
+
+def test_am_morgen_and_heute_morgen_are_today_not_tomorrow():
+    assert dv.question_days("Wie wird das Wetter am Morgen?") == ("now", "today")
+    assert dv.weather_answer(BOARD_CTX, "de", "Wie wird das Wetter am Morgen?") == \
+        "Jetzt bewölkt, 4 °C, heute 2 bis 6 °C."
+    assert dv.weather_answer(BOARD_CTX, "de", "Wie war es heute Morgen?") == \
+        "Jetzt bewölkt, 4 °C, heute 2 bis 6 °C."
+
+
+def test_string_valued_days_used_as_is():
+    ctx = {"weather": {"now": "3 °C cloudy"}}
+    assert dv.weather_answer(ctx, "de", "Wie ist das Wetter?") == "Jetzt: 3 °C cloudy."
+    ctx = {"weather": {"tomorrow": "5 °C, rain, 80 %"}}
+    assert dv.weather_answer(ctx, "en", "What's the weather tomorrow?") == "Tomorrow: 5 °C, rain, 80 %."
+
+
+def test_round_half_up_helper():
+    assert dv._r(2.5) == 3 and dv._r(37.5) == 38 and dv._r(-2.5) == -2 and dv._r(0.49) == 0
+    assert dv.weather_lines({"weather": {"temp": 2.5}}, "en") == ["Weather now: 3 °C."]
+
+
+class FakeSupertonic:
+    sample_rate = 44100
+
+    def __init__(self):
+        self.calls = []
+
+    def synthesize(self, text, voice_style, total_steps=8, speed=1.05, max_chunk_length=None,
+                   silence_duration=0.3, lang=None):
+        self.calls.append((text, lang, voice_style))
+        return np.full((1, 1000), 0.1, dtype=np.float32), 0.0
+
+
+def test_speech_segments_pauses():
+    assert dv.speech_segments("Heute 3 bis 8 Grad, Regen zu 70 Prozent.") == [
+        ("Heute 3 bis 8 Grad,", 0.06), ("Regen zu 70 Prozent.", 0.0)]
+    assert dv.speech_segments("Ja!") == [("Ja!", 0.0)]
+    assert dv.speech_segments("") == []
+
+
+def test_speech_segments_merge_short_pieces():
+    assert dv.speech_segments("Hallo, wie geht es dir? Gut.") == [("Hallo, wie geht es dir? Gut.", 0.0)]
+    assert dv.speech_segments("Ja, gut. Heute ist es warm heute.") == [
+        ("Ja, gut. Heute ist es warm heute.", 0.0)]
+    # a trailing short piece joins the previous segment, which then ends the speech (no pause)
+    assert dv.speech_segments("Heute ist es kalt, und morgen regnet es. Ja.") == [
+        ("Heute ist es kalt,", 0.06), ("und morgen regnet es. Ja.", 0.0)]
+
+
+def test_speech_segments_numbers_are_not_cut():
+    assert dv.speech_segments("Es sind 3,5 Grad heute warm.") == [("Es sind 3,5 Grad heute warm.", 0.0)]
+    assert dv.speech_segments("Die Zahl ist 12.5 heute genau.") == [("Die Zahl ist 12.5 heute genau.", 0.0)]
+
+
+def test_speech_segments_abbreviations_are_not_cut():
+    assert dv.speech_segments("Heute regnet es bei uns z. B. in Wien. Morgen wird es wieder regnen.") == [
+        ("Heute regnet es bei uns z. B. in Wien.", 0.15), ("Morgen wird es wieder regnen.", 0.0)]
+    for abbr in ("Nr.", "ca.", "bzw.", "usw.", "Dr.", "e.g.", "i.e.", "etc."):
+        text = f"Das gilt hier {abbr} für heute und morgen."
+        assert len(dv.speech_segments(text)) == 1, abbr
+
+
+class PaddedSupertonic:
+    """Each call returns 0.35 s silence + 0.5 s speech (0.1) + 0.6 s silence, like the real model."""
+    sample_rate = 44100
+
+    def __init__(self, on_call=None):
+        self.calls = []
+        self.on_call = on_call
+
+    def synthesize(self, text, voice_style, total_steps=8, speed=1.05, max_chunk_length=None,
+                   silence_duration=0.3, lang=None):
+        self.calls.append(text)
+        if self.on_call:
+            self.on_call(len(self.calls))
+        wav = np.concatenate([np.zeros(int(0.35 * 44100), np.float32),
+                              np.full(int(0.5 * 44100), 0.1, np.float32),
+                              np.zeros(int(0.6 * 44100), np.float32)])
+        return wav.reshape(1, -1), 0.0
+
+
+def _zero_runs_between_speech(audio):
+    nz = np.flatnonzero(audio)
+    return [int(g) for g in (np.diff(nz) - 1) if g > 0]
+
+
+def test_trim_silence_keeps_margin_only():
+    wav = np.concatenate([np.zeros(1000), np.full(500, 0.5), np.zeros(1000)]).astype(np.float32)
+    out = dv.trim_silence(wav, 10000)  # 10 ms window = 100 samples, margin = 200 samples
+    assert len(out) == 200 + 500 + 200
+    assert dv.trim_silence(np.zeros(500, np.float32), 10000).size == 0
+
+
+def test_supertonic_gaps_equal_configured_pauses_within_25ms():
+    eng = PaddedSupertonic()
+    text = "Heute ist es sehr kalt, morgen wird es wärmer. Bis bald dann."
+    audio, rate = dv.SupertonicVoice(eng, "S").synthesize(text, "de")
+    assert eng.calls == ["Heute ist es sehr kalt,", "morgen wird es wärmer.", "Bis bald dann."]
+    gaps = _zero_runs_between_speech(audio)
+    assert len(gaps) == 2
+    for gap, pause in zip(gaps, (dv.PAUSE_CLAUSE, dv.PAUSE_SENTENCE)):
+        assert abs(gap - pause * rate) <= 0.025 * rate
+    nz = np.flatnonzero(audio)
+    assert nz[0] <= 0.025 * rate and (len(audio) - 1 - nz[-1]) <= 0.025 * rate  # no lead/trail
+
+
+def test_supertonic_merged_short_pieces_one_call():
+    eng = PaddedSupertonic()
+    dv.SupertonicVoice(eng, "S").synthesize("Ja, gut. Heute ist es warm heute.", "de")
+    assert eng.calls == ["Ja, gut. Heute ist es warm heute."]
+
+
+def test_supertonic_stops_before_next_segment_when_cancelled():
+    ev = threading.Event()
+    eng = PaddedSupertonic(on_call=lambda n: ev.set() if n == 1 else None)
+    dv.SupertonicVoice(eng, "S").synthesize(
+        "Heute ist es sehr kalt, morgen wird es wärmer. Bis bald dann.", "de", cancel=ev)
+    assert len(eng.calls) == 1
+
+
+class SlowTts:
+    def __init__(self):
+        self.saw = None
+        self.done = threading.Event()
+
+    def synthesize(self, text, lang, lock_timeout=None, cancel=None):
+        self.saw = cancel.wait(2.0)  # True once speak() gave up on this synth
+        self.done.set()
+        return np.zeros(1600, np.float32), 16000
+
+
+def test_speak_timeout_sets_cancel():
+    tts = SlowTts()
+    assert dv.speak(tts, "Hallo.", "de", timeout=0.05) is None
+    assert tts.done.wait(3) and tts.saw is True
+
+
+def test_unknown_day_prompt_gets_no_data_line_not_today_lines():
+    ctx = {**BOARD_CTX, "weekday": "Wednesday"}
+    for lang, q, line in (
+            ("de", "Brauche ich übermorgen eine Jacke?", "Keine Wetterdaten für den gefragten Tag."),
+            ("de", "Wie warm wird es am Samstag?", "Keine Wetterdaten für den gefragten Tag."),
+            ("en", "Do I need a coat the day after tomorrow?", "No weather data for the day asked.")):
+        prompt = dv.build_system_prompt(lang, ctx, q)
+        assert line in prompt
+        assert "Wetter heute" not in prompt and "Wetter jetzt" not in prompt
+        assert "Wetter morgen" not in prompt and "Weather today" not in prompt
+        assert "Weather now" not in prompt and "Weather tomorrow" not in prompt
+    assert dv.weather_days_for("Brauche ich übermorgen eine Jacke?", ctx) == ()
+    assert dv.weather_days_for("Wie wird das Wetter morgen?", ctx) == ("tomorrow",)
+
+
+def test_german_weekday_name_on_board_maps_days():
+    ctx = {"weekday": "Mittwoch"}
+    assert dv.question_days("Wetter am Mittwoch?", ctx) == ("today",)
+    assert dv.question_days("Wetter am Donnerstag?", ctx) == ("tomorrow",)
+    assert dv.question_days("Wetter am Samstag?", ctx) is None
+
+
+def test_speech_text_range_only_for_standalone_numbers():
+    assert dv.speech_text("Am 2026-12-02 regnet es 3-8 °C", "de") == "Am 2026-12-02 regnet es 3 bis 8 Grad"
+    assert dv.speech_text("Am 2026-12-02 regnet es 3-8 °C", "en") == "Am 2026-12-02 regnet es 3 to 8 degrees"
+
+
+def test_run_tool_get_weather_removed_and_timer_kept():
+    res, t = dv.run_tool("get_weather", {"day": "now"})
     assert "error" in res and t is None
+    res, t = dv.run_tool("delete_everything", {})
+    assert "error" in res and t is None
+    assert dv.run_tool("start_timer", {"seconds": 5}) == ({"ok": True, "seconds": 5}, 5)
 
 
 @pytest.mark.parametrize("bad", [-5, 999999, 0, True, "abc", None, 1.5])
@@ -747,14 +1186,14 @@ def test_tts_voice_choice(tmp_path):
         loaded.append(path)
         return Voice()
 
-    tts = dv.Tts(str(tmp_path), loader)
+    tts = dv.Tts(str(tmp_path), loader, de_engine="piper")
     audio, rate = tts.synthesize("Hallo", "de")
     assert rate == 22050 and len(audio) == 200
     tts.synthesize("Hello", "en")
     tts.synthesize("Bonjour", "fr")
     tts.synthesize("Nochmal", "de")
-    assert loaded == [str(tmp_path / "de_DE-thorsten-medium.onnx"),
-                      str(tmp_path / "en_US-lessac-medium.onnx")]  # lazy, once per voice
+    assert loaded == [str(tmp_path / "de_DE-kerstin-medium.onnx"),
+                      str(tmp_path / "en_US-lessac-high.onnx")]  # lazy, once per voice
 
 
 def test_short_utterance_reuses_language(answer_env):
@@ -796,10 +1235,131 @@ def test_answer_audio_capped(answer_env):
     assert code == 200 and len(base64.b64decode(body["audio_b64"])) == 2 * 16000 * 15
 
 
-def test_to_pcm16k_clamps():
+def test_to_pcm16k_normalizes_to_half_scale():
+    # Peak is normalized to 0.5 (-6 dBFS), so an overdriven input comes out at half scale, not clipped.
     pcm = dv.to_pcm16k(np.array([2.0, -2.0, 0.0], dtype=np.float32), 16000)
-    assert list(np.frombuffer(pcm, dtype="<i2")) == [32767, -32767, 0]
+    assert list(np.frombuffer(pcm, dtype="<i2")) == [16383, -16383, 0]
     assert dv.to_pcm16k(np.zeros(0, dtype=np.float32), 22050) == b""
+
+
+def test_resample_fft_length_rate_and_tone():
+    t = np.arange(22050) / 22050.0
+    tone = np.sin(2 * np.pi * 440.0 * t)
+    out = dv.resample_fft(tone, 22050)
+    assert len(out) == 16000
+    spec = np.abs(np.fft.rfft(out))
+    assert np.argmax(spec) == 440  # 1 s at 16 kHz: bin index == Hz
+    assert dv.resample_fft(tone, 16000) is tone  # same rate: untouched
+
+
+def test_to_pcm16k_resampled_length_peak_no_clip():
+    rng = np.random.default_rng(1)
+    raw = (rng.standard_normal(22050) * 3.0).astype(np.float32)  # overdriven, 1 s at 22.05 kHz
+    pcm = dv.to_pcm16k(raw, 22050)
+    s = np.frombuffer(pcm, dtype="<i2")
+    assert len(s) == 16000  # 16 kHz, 1 s
+    assert int(np.max(np.abs(s))) == int(0.5 * 32767)  # peak exactly at -6 dBFS
+    assert int(np.max(np.abs(s))) < 32767  # no clipping
+
+
+def test_to_pcm16k_silence_stays_silent():
+    pcm = dv.to_pcm16k(np.zeros(44100, dtype=np.float32), 44100)
+    assert len(pcm) == 2 * 16000 and not any(np.frombuffer(pcm, dtype="<i2"))
+    tiny = dv.to_pcm16k(np.full(16000, 1e-6, dtype=np.float32), 16000)
+    assert not any(np.frombuffer(tiny, dtype="<i2"))  # below the normalize threshold: left alone
+
+
+def test_tts_default_german_is_supertonic(tmp_path, monkeypatch):
+    for k in ("DESKHUB_VOICE_DE_ENGINE", "DESKHUB_VOICE_DE_VOICE", "DESKHUB_VOICE_SUPERTONIC_DIR"):
+        monkeypatch.delenv(k, raising=False)
+    calls = []
+
+    class Sup:
+        sample_rate = 44100
+
+        def synthesize(self, text, lang):
+            calls.append(("synth", lang, text))
+            return np.full(44100, 0.2, dtype=np.float32), 44100
+
+    def sup_loader(model_dir, voice):
+        calls.append(("load", model_dir, voice))
+        return Sup()
+
+    piper_paths = []
+
+    def piper_loader(path):
+        piper_paths.append(path)
+        raise AssertionError("piper must not load for default German")
+
+    tts = dv.Tts(str(tmp_path), piper_loader, supertonic_loader=sup_loader)
+    audio, rate = tts.synthesize("Hallo", "de")
+    assert rate == 44100 and len(audio) == 44100
+    assert calls == [("load", dv.SUPERTONIC_DIR, "F1"), ("synth", "de", "Hallo")]
+    assert piper_paths == []
+
+
+def test_tts_english_is_piper_lessac_high(tmp_path):
+    class Chunk:
+        sample_rate = 22050
+        audio_float_array = np.zeros(100, dtype=np.float32)
+
+    class Voice:
+        def synthesize(self, text):
+            return iter([Chunk()])
+
+    paths = []
+
+    def piper_loader(path):
+        paths.append(path)
+        return Voice()
+
+    def sup_loader(model_dir, voice):
+        raise AssertionError("supertonic must not load for English")
+
+    tts = dv.Tts(str(tmp_path), piper_loader, supertonic_loader=sup_loader)
+    tts.synthesize("Hello", "en")
+    assert paths == [str(tmp_path / "en_US-lessac-high.onnx")]
+
+
+def test_tts_env_engine_and_voice_fallback(tmp_path, monkeypatch):
+    monkeypatch.setenv("DESKHUB_VOICE_DE_ENGINE", "piper")
+    monkeypatch.delenv("DESKHUB_VOICE_DE_VOICE", raising=False)
+    tts = dv.Tts(str(tmp_path), lambda p: None, supertonic_loader=lambda d, v: None)
+    assert tts.de_engine == "piper" and tts.de_voice == "de_DE-kerstin-medium"
+    monkeypatch.setenv("DESKHUB_VOICE_DE_ENGINE", "bogus")
+    tts = dv.Tts(str(tmp_path), lambda p: None, supertonic_loader=lambda d, v: None)
+    assert tts.de_engine == "supertonic" and tts.de_voice == "F1"  # unknown engine: default
+    monkeypatch.setenv("DESKHUB_VOICE_DE_ENGINE", "supertonic")
+    monkeypatch.setenv("DESKHUB_VOICE_DE_VOICE", "M2")
+    monkeypatch.setenv("DESKHUB_VOICE_SUPERTONIC_DIR", "/models/st")
+    tts = dv.Tts(str(tmp_path), lambda p: None, supertonic_loader=lambda d, v: None)
+    assert tts.de_voice == "M2" and tts.supertonic_dir == "/models/st"
+
+
+def test_tts_supertonic_missing_files_fail_without_download(tmp_path):
+    # The package would fetch missing files itself; the service must refuse before that.
+    with pytest.raises(FileNotFoundError):
+        dv.supertonic_load(str(tmp_path), "F1")
+
+
+def test_weather_de_covers_every_firmware_string():
+    import pathlib
+    import re
+
+    src = pathlib.Path(__file__).resolve().parents[2] / "firmware" / "main" / "weather_data.c"
+    text = src.read_text(encoding="utf-8")
+    body = text.split("const char *weather_text(int code)", 1)[1].split("\n}\n", 1)[0]
+    firmware = re.findall(r'return "([^"]+)";', body)
+    assert len(firmware) >= 20
+    missing = [s for s in firmware if s not in dv.WEATHER_DE]
+    assert missing == []
+    assert dv.WEATHER_DE["Overcast"] == "bewölkt" and dv.WEATHER_DE["Storm with hail"] == "Gewitter mit Hagel"
+
+
+def test_cond_text_de_map_and_en_lowercase():
+    assert dv.cond_text("Storm with hail", "de") == "Gewitter mit Hagel"
+    assert dv.cond_text("Storm with hail", "en") == "storm with hail"
+    assert dv.cond_text("Mystery sky", "de") == "Mystery sky"  # unknown German: unchanged
 
 
 def test_answer_413(answer_env):
@@ -919,7 +1479,7 @@ def test_answer_tts_deadline_skips_audio_and_frees_lock(answer_env, monkeypatch,
             yield SimpleNamespace(audio_float_array=np.zeros(2205, dtype=np.float32),
                                   sample_rate=22050)
 
-    tts = dv.Tts(voice_dir="/nonexistent", loader=lambda path: BlockingVoice())
+    tts = dv.Tts(voice_dir="/nonexistent", loader=lambda path: BlockingVoice(), de_engine="piper")
     monkeypatch.setattr(dv, "MIN_TTS_SECS", 0.0)
     clk = Clock()
 
