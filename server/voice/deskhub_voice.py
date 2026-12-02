@@ -2,7 +2,8 @@
 
 Backend: faster-whisper on the CPU, or a local whisper.cpp whisper-server (GPU) when
 DESKHUB_VOICE_WHISPER_URL is set, with the CPU path as fallback.
-Answers: local Ollama chat model with timer/weather tools, spoken by Piper.
+Answers: local Ollama chat model with timer/weather tools, spoken by Supertonic (German)
+or Piper (English, or German when DESKHUB_VOICE_DE_ENGINE=piper).
 
 LAN-only plain HTTP. POST /v1/transcribe with raw s16le 16 kHz mono PCM;
 POST /v1/answer with JSON {text, language, context}.
@@ -11,6 +12,7 @@ import base64
 import hmac
 import io
 import json
+import math
 import os
 import re
 import secrets
@@ -357,14 +359,46 @@ OLLAMA_TIMEOUT = 30
 ANSWER_DEADLINE = 40  # s for the whole /v1/answer; the app gives up after 45 s
 MIN_ROUND_SECS = 1.0  # less left: no Ollama round (502)
 MIN_TTS_SECS = 3.0    # less left: no speech (audio null)
+RAIN_MENTION_PCT = 50  # rain chance goes into the weather lines only from this %
 MEMORY_TURNS = 3
 MEMORY_TTL = 300  # s
 SHORT_WORDS = 3   # fewer words reuse the previous turn's language
 TIMER_MAX = 86400
 TTS_RATE = 16000
 TTS_MAX_SECS = 15
+TTS_PEAK = 0.5  # -6 dBFS: every answer leaves the service at the same level
 WEATHER_DAYS = ("now", "today", "tomorrow")
-PIPER_VOICES = {"de": "de_DE-thorsten-medium", "en": "en_US-lessac-medium"}
+PIPER_VOICES = {"de": "de_DE-kerstin-medium", "en": "en_US-lessac-high"}
+DE_ENGINES = ("supertonic", "piper")
+DE_DEFAULT_VOICE = {"supertonic": "F1", "piper": PIPER_VOICES["de"]}
+SUPERTONIC_MODEL = "supertonic-3"
+SUPERTONIC_DIR = "/var/lib/deskhub-voice/supertonic"
+SUPERTONIC_STEPS = 8
+SUPERTONIC_SPEED = 1.05
+# German condition words for firmware/main/weather_data.c weather_text(); unknown ones stay as is.
+WEATHER_DE = {
+    "Clear": "klar",
+    "Mostly clear": "überwiegend klar",
+    "Partly cloudy": "teilweise bewölkt",
+    "Overcast": "bewölkt",
+    "Fog": "Nebel",
+    "Drizzle": "Nieselregen",
+    "Freezing drizzle": "gefrierender Nieselregen",
+    "Light rain": "leichter Regen",
+    "Rain": "Regen",
+    "Heavy rain": "starker Regen",
+    "Freezing rain": "gefrierender Regen",
+    "Light snow": "leichter Schneefall",
+    "Snow": "Schneefall",
+    "Heavy snow": "starker Schneefall",
+    "Snow grains": "Schneegriesel",
+    "Showers": "Regenschauer",
+    "Heavy showers": "starke Regenschauer",
+    "Snow showers": "Schneeschauer",
+    "Thunderstorm": "Gewitter",
+    "Storm with hail": "Gewitter mit Hagel",
+    "Unknown": "unbekannt",
+}
 
 TOOLS = [
     {
@@ -378,18 +412,6 @@ TOOLS = [
                 "properties": {"seconds": {"type": "integer",
                                            "description": "Timer length in seconds (1-86400)"}},
                 "required": ["seconds"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "get_weather",
-            "description": "Get the weather at the user's location for now, today or tomorrow.",
-            "parameters": {
-                "type": "object",
-                "properties": {"day": {"type": "string", "enum": list(WEATHER_DAYS)}},
-                "required": ["day"],
             },
         },
     },
@@ -408,18 +430,22 @@ def llm_config() -> dict:
     }
 
 
-def build_system_prompt(lang, ctx) -> str:
+def build_system_prompt(lang, ctx, question=None) -> str:
     language = "German" if lang == "de" else "English"
     lines = [
         "You are the voice assistant of a small desk display.",
         f"Answer in {language}, the language of the question.",
-        "Answer in one short sentence, at most 25 words. Your answer is spoken aloud and shown on a small screen.",
-        "For weather, give only the condition and the temperatures, rounded, without percentages unless asked.",
+        "Answer in one short sentence, at most 15 words. Your answer is spoken aloud and shown on a small screen.",
+        "For weather, give only the condition and the low and high temperature. Mention the chance of rain "
+        "only when asked about rain or when it is 50 % or more.",
+        "When you start a timer, only confirm it in a few words, e.g. \"Timer auf fünf Minuten gestellt.\"",
         "Never use markdown, lists or emoji.",
         "Give the correct fact directly. Never state something and then correct it in the same answer.",
         "If you are not sure about a fact, say so instead of guessing.",
         "Only start a timer when the user explicitly asks for one.",
-        "Never invent weather: use the get_weather tool for any weather question.",
+        "For weather questions, answer only from the weather lines below; if they don't cover "
+        "the day asked, say you only know today and tomorrow.",
+        "Never say percentages of clouds.",
     ]
     if isinstance(ctx, dict):
         for key, label in (("now", "Local date and time"), ("weekday", "Weekday"),
@@ -427,6 +453,12 @@ def build_system_prompt(lang, ctx) -> str:
             val = ctx.get(key)
             if isinstance(val, (str, int, float)) and not isinstance(val, bool) and str(val).strip():
                 lines.append(f"{label}: {str(val).strip()[:80]}")
+        days = weather_days_for(question, ctx)
+        if not days:  # the question names a day the board has no data for: no today/now lines
+            if has_weather(ctx):
+                lines.append(NO_DATA_LINE[lang])
+        else:
+            lines.extend(weather_lines(ctx, lang, days, wants_rain(question)))
     return "\n".join(lines)
 
 
@@ -442,18 +474,315 @@ def tool_start_timer(args):
     return {"ok": True, "seconds": sec}, sec
 
 
-def tool_get_weather(args, ctx):
-    day = args.get("day") if isinstance(args, dict) else None
-    if day not in WEATHER_DAYS:
-        return {"error": "day must be now, today or tomorrow"}
+WEATHER_LABELS = {
+    "de": {"now": "Wetter jetzt", "today": "Wetter heute", "tomorrow": "Wetter morgen",
+           "feels": "gefühlt", "wind": "Wind", "rain": "Regenwahrscheinlichkeit", "to": "bis"},
+    "en": {"now": "Weather now", "today": "Weather today", "tomorrow": "Weather tomorrow",
+           "feels": "feels like", "wind": "wind", "rain": "chance of rain", "to": "to"},
+}
+
+
+def _num(v):
+    """Finite number or None (bools, NaN and inf from the board are skipped)."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    f = float(v)
+    return f if math.isfinite(f) else None
+
+
+def cond_text(cond, lang) -> str:
+    """Board condition word in the answer language. German: map; English: lowercase.
+    Unknown German words stay as sent."""
+    cond = str(cond).strip()[:80]
+    if lang == "de":
+        return WEATHER_DE.get(cond, cond)
+    return cond.lower()
+
+
+def _r(x) -> int:
+    """Round half up (2.5 -> 3, -2.5 -> -2): the one rounding for weather numbers."""
+    return math.floor(x + 0.5)
+
+
+GERMAN_WEEKDAYS = {"montag": "monday", "dienstag": "tuesday", "mittwoch": "wednesday",
+                   "donnerstag": "thursday", "freitag": "friday", "samstag": "saturday",
+                   "sonntag": "sunday"}
+EN_WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
+UNKNOWN_DAY_RE = re.compile(
+    r"\b(übermorgen|uebermorgen|day after tomorrow|wochenende|weekend|nächste woche|"
+    r"naechste woche|next week)\b")
+WEEKDAY_RE = re.compile(r"\b(" + "|".join(list(GERMAN_WEEKDAYS) + list(EN_WEEKDAYS)) + r")\b")
+
+
+def _weekday_pair(ctx):
+    """(today, tomorrow) English weekday names from the board's ctx["weekday"], or (None, None)."""
+    wd = ctx.get("weekday") if isinstance(ctx, dict) else None
+    wd = wd.strip().lower() if isinstance(wd, str) else ""
+    wd = GERMAN_WEEKDAYS.get(wd, wd)  # German names too, in case the board ever sends them
+    if wd not in EN_WEEKDAYS:
+        return None, None
+    return wd, EN_WEEKDAYS[(EN_WEEKDAYS.index(wd) + 1) % 7]
+
+
+def question_days(question, ctx=None):
+    """("today",), ("tomorrow",), ("now", "today") by default, or None when the question names a
+    day the board has no data for (day after tomorrow, weekend, next week, other weekdays)."""
+    q = str(question or "").lower()
+    q = re.sub(r"\bguten morgen\b", " ", q)
+    q = re.sub(r"^\s*morgen\s*[,!.]", " ", q)  # leading greeting "Morgen, ..."
+    q = re.sub(r"\b(heute morgen|am morgen)\b", " heute ", q)  # time of day, not tomorrow
+    if UNKNOWN_DAY_RE.search(q):
+        return None
+    m = WEEKDAY_RE.search(q)
+    if m:
+        name = GERMAN_WEEKDAYS.get(m.group(1), m.group(1))
+        today_wd, tomorrow_wd = _weekday_pair(ctx)
+        if name == today_wd:
+            return ("today",)
+        if name == tomorrow_wd:
+            return ("tomorrow",)
+        return None
+    if re.search(r"\b(morgen|tomorrow)\b", q):
+        return ("tomorrow",)
+    return ("now", "today")
+
+
+def weather_days_for(question, ctx=None) -> tuple:
+    """Days whose weather line goes into the prompt: only the asked day, so a 3B model can't
+    mix tomorrow's numbers into today's answer. () when the question names a day the board has
+    no data for (then the prompt gets the no-data line, not today's numbers)."""
+    days = question_days(question, ctx)
+    if days is None:
+        return ()
+    return ("tomorrow",) if days == ("tomorrow",) else ("now", "today")
+
+
+RAIN_RE = re.compile(r"regen|regnet|rain|niederschlag|schirm|umbrella")
+
+
+def wants_rain(question) -> bool:
+    return bool(RAIN_RE.search(str(question or "").lower()))
+
+
+def weather_lines(ctx, lang, days=None, rain=False) -> list:
+    """One plain line per day the board sent (now, today, tomorrow). The board sends values
+    already in the user's units (°F/mph when units is imperial); this only labels them."""
     weather = ctx.get("weather") if isinstance(ctx, dict) else None
-    if not isinstance(weather, dict) or weather.get(day) in (None, "", {}):
-        return {"error": "no weather data"}
-    return {"day": day, "weather": weather[day]}
+    if not isinstance(weather, dict):
+        return []
+    lang = "de" if lang == "de" else "en"
+    L = WEATHER_LABELS[lang]
+    imperial = ctx.get("units") == "imperial"
+    unit = "°F" if imperial else "°C"
+    out = []
+    for day in WEATHER_DAYS:
+        if days is not None and day not in days:
+            continue
+        w = weather.get(day)
+        if day == "now" and not isinstance(w, (str, dict)):
+            w = weather  # the board sends the current fields at the top level of weather
+        if isinstance(w, str) and w.strip():
+            out.append(f"{L[day]}: {w.strip()[:80]}")
+            continue
+        if not isinstance(w, dict):
+            continue
+        parts = []
+        if isinstance(w.get("cond"), str) and w["cond"].strip():
+            c = cond_text(w["cond"], lang)
+            # German: capitalized as a sentence start ("Leichter Regen"); the 3B model mangled
+            # the lowercase form ("Lichter Regen").
+            parts.append(c[:1].upper() + c[1:] if lang == "de" else c)
+        if day == "now":
+            t = _num(w.get("temp"))
+            if t is not None:
+                parts.append(f"{_r(t)} {unit}")
+            f = _num(w.get("feels"))
+            if f is not None:
+                parts.append(f"{L['feels']} {_r(f)} {unit}")
+            wind = _num(w.get("wind"))
+            if wind is not None:
+                parts.append(f"{L['wind']} {_r(wind)} {'mph' if imperial else 'km/h'}")
+        else:
+            lo, hi = _num(w.get("lo")), _num(w.get("hi"))
+            if lo is not None and hi is not None:
+                parts.append(f"{_r(lo)} {L['to']} {_r(hi)} {unit}")
+            elif hi is not None or lo is not None:
+                parts.append(f"{_r(hi if hi is not None else lo)} {unit}")
+            p = _num(w.get("precip"))
+            # Only a likely rain chance: a 3B model otherwise reads out every percentage.
+            if p is not None and (p >= RAIN_MENTION_PCT or rain):
+                parts.append(f"{L['rain']} {_r(p)} %" if lang == "de"
+                             else f"{_r(p)} % {L['rain']}")
+        if parts:
+            out.append(f"{L[day]}: {', '.join(parts)}.")
+    return out
 
 
-def run_tool(name, args, ctx):
-    """Return (result dict, timer_seconds or None). Unknown tools give an error result."""
+def _day_fields(weather, day):
+    """Dict for a day, or None. "now" reads the top level when weather["now"] is absent."""
+    w = weather.get(day)
+    if day == "now" and not isinstance(w, (str, dict)):
+        w = weather
+    return w if isinstance(w, dict) else None
+
+
+WEATHER_STEM_RE = re.compile(
+    # compounds ("Sommerwetter", "Regenschirm") and bare stems; "Regenbogen" is excluded
+    r"\b(?!regenbogen)\w*(?:wetter|regen|regn|schirm|gewitter|schnee|schneit|nebel|schauer|"
+    r"hagel|weather|rain|snow|storm|forecast)\w*\b"
+    r"|\b(?:wind(?!ows?\b)\w*|sonn(?:e|ig)\w*|sunny|windy|umbrella)\b", re.IGNORECASE)  # not "Windows"
+# Bare temperature words count only together with a day word ("Wie warm soll Milch sein?" does not).
+WEATHER_GATED_RE = re.compile(
+    r"\b(grad|warm|kalt|cold|hot|temperaturen?|temperature|degrees)\b", re.IGNORECASE)
+WEATHER_DAY_RE = re.compile(r"\b(heute|morgen|today|tomorrow|draußen|outside)\b", re.IGNORECASE)
+MISSING_WEATHER = {"de": "Dafür habe ich keine Wetterdaten.",
+                   "en": "I don't have weather data for that."}
+NO_DATA_LINE = {"de": "Keine Wetterdaten für den gefragten Tag.",
+                "en": "No weather data for the day asked."}
+WA = {  # sentence words per language
+    "de": {"tomorrow": "Morgen", "today": "Heute", "now": "Jetzt", "to": "bis", "today_lc": "heute"},
+    "en": {"tomorrow": "Tomorrow", "today": "Today", "now": "Now", "to": "to", "today_lc": "today"},
+}
+
+
+def is_weather_question(text) -> bool:
+    """Weather stems (Wetter, Regen, Schirm, Gewitter, Sonne, ...) always count. Temperature words
+    (grad, warm, kalt, cold, hot, Temperatur, degrees) count only with a day word. "Regenbogen" and
+    "Warmwasser" do not count."""
+    s = str(text or "")
+    if WEATHER_STEM_RE.search(s):
+        return True
+    return bool(WEATHER_GATED_RE.search(s) and WEATHER_DAY_RE.search(s))
+
+
+def has_weather(ctx) -> bool:
+    return isinstance(ctx, dict) and isinstance(ctx.get("weather"), dict) and bool(ctx["weather"])
+
+
+def _rain_clause(p, lang):
+    return f"Regen zu {_r(p)} %" if lang == "de" else f"{_r(p)} % chance of rain"
+
+
+def _range_text(lo, hi, unit, to):
+    if lo is not None and hi is not None:
+        return f"{_r(lo)} {to} {_r(hi)} {unit}"
+    v = hi if hi is not None else lo
+    return None if v is None else f"{_r(v)} {unit}"
+
+
+def _forecast_sentence(d, label, lang, unit):
+    """"Morgen leichter Regen, 3 bis 8 °C, Regen zu 70 %." (rain only from RAIN_MENTION_PCT)."""
+    w = WA[lang]
+    bits = []
+    c = cond_text(d["cond"], lang) if isinstance(d.get("cond"), str) and d["cond"].strip() else None
+    if c:
+        bits.append(c)
+    rng = _range_text(_num(d.get("lo")), _num(d.get("hi")), unit, w["to"])
+    if rng:
+        bits.append(rng)
+    p = _num(d.get("precip"))
+    if p is not None and p >= RAIN_MENTION_PCT:
+        bits.append(_rain_clause(p, lang))
+    return f"{label} " + ", ".join(bits) + "." if bits else None
+
+
+def _rain_sentence(d, label, lang):
+    """"Morgen regnet es wahrscheinlich, Regen zu 70 %." or the unlikely form; None without precip."""
+    p = _num(d.get("precip")) if isinstance(d, dict) else None
+    if p is None:
+        return None
+    likely = p >= RAIN_MENTION_PCT
+    if lang == "de":
+        verb = "regnet es wahrscheinlich, Regen zu" if likely else "regnet es eher nicht, Regen zu"
+        return f"{label} {verb} {_r(p)} %."
+    return f"{label} rain is {'likely' if likely else 'unlikely'}, {_r(p)} % chance."
+
+
+def _text_day(weather, day):
+    """A day sent as a plain string ("3 °C cloudy"): used as-is, like the prompt path does."""
+    v = weather.get(day)
+    return v.strip()[:80] if isinstance(v, str) and v.strip() else None
+
+
+def _now_today_sentence(weather, lang, unit):
+    """"Jetzt bewölkt, 4 °C, heute 2 bis 6 °C." or "Heute bewölkt, 2 bis 6 °C." (today only).
+    String-valued days: "Jetzt: 3 °C cloudy."."""
+    w = WA[lang]
+    now_text = _text_day(weather, "now")
+    now = None if now_text else _day_fields(weather, "now")
+    today_text = _text_day(weather, "today")
+    today = weather.get("today") if isinstance(weather.get("today"), dict) else None
+    now_bits = []
+    if now:
+        if isinstance(now.get("cond"), str) and now["cond"].strip():
+            now_bits.append(cond_text(now["cond"], lang))
+        t = _num(now.get("temp"))
+        if t is not None:
+            now_bits.append(f"{_r(t)} {unit}")
+    if now_text or now_bits:
+        head = f"{w['now']}: {now_text}" if now_text else f"{w['now']} " + ", ".join(now_bits)
+        if today_text:
+            return f"{head}, {w['today_lc']}: {today_text}."
+        tail = []
+        if today:
+            rng = _range_text(_num(today.get("lo")), _num(today.get("hi")), unit, w["to"])
+            if rng:
+                tail.append(rng)
+            p = _num(today.get("precip"))
+            if p is not None and p >= RAIN_MENTION_PCT:
+                tail.append(_rain_clause(p, lang))
+        if tail:
+            return f"{head}, {w['today_lc']} " + ", ".join(tail) + "."
+        return head + "."
+    if today_text:
+        return f"{w['today']}: {today_text}."
+    if today:
+        bits = []
+        if isinstance(today.get("cond"), str) and today["cond"].strip():
+            bits.append(cond_text(today["cond"], lang))
+        rng = _range_text(_num(today.get("lo")), _num(today.get("hi")), unit, w["to"])
+        if rng:
+            bits.append(rng)
+        p = _num(today.get("precip"))
+        if p is not None and p >= RAIN_MENTION_PCT:
+            bits.append(_rain_clause(p, lang))
+        if bits:
+            return f"{w['today']} " + ", ".join(bits) + "."
+    return None
+
+
+def weather_answer(ctx, lang, question) -> str:
+    """Fixed weather sentence from the board context; no LLM. Display keeps °C/°F and %.
+    Days the board has no data for (day after tomorrow, weekend, other weekdays) get the
+    missing-data sentence."""
+    lang = "de" if lang == "de" else "en"
+    w = WA[lang]
+    weather = ctx["weather"]
+    unit = "°F" if ctx.get("units") == "imperial" else "°C"
+    days = question_days(question, ctx)
+    if days is None:
+        return MISSING_WEATHER[lang]
+    if days == ("tomorrow",):
+        d = weather.get("tomorrow")
+        if isinstance(d, str) and d.strip():
+            return f"{w['tomorrow']}: {d.strip()[:80]}."
+        if not isinstance(d, dict):
+            return MISSING_WEATHER[lang]
+        if wants_rain(question):
+            s = _rain_sentence(d, w["tomorrow"], lang)
+            if s:
+                return s
+        return _forecast_sentence(d, w["tomorrow"], lang, unit) or MISSING_WEATHER[lang]
+    if wants_rain(question) and isinstance(weather.get("today"), dict):
+        s = _rain_sentence(weather["today"], w["today"], lang)
+        if s:
+            return s
+    return _now_today_sentence(weather, lang, unit) or MISSING_WEATHER[lang]
+
+
+def run_tool(name, args, ctx=None, lang="en"):
+    """Return (result dict, timer_seconds or None). Unknown tools give an error result.
+    ctx and lang are unused now that weather is in the prompt; kept for callers."""
     if isinstance(args, str):
         try:
             args = json.loads(args)
@@ -461,8 +790,6 @@ def run_tool(name, args, ctx):
             args = {}
     if name == "start_timer":
         return tool_start_timer(args)
-    if name == "get_weather":
-        return tool_get_weather(args, ctx), None
     return {"error": f"unknown tool {str(name)[:40]}"}, None
 
 
@@ -508,6 +835,25 @@ def warm_llm(cfg) -> None:
     threading.Thread(target=run, daemon=True, name="llm-warm").start()
 
 
+def warm_tts(tts):
+    """Load the German and English voices in the background so the first answer is not slow.
+    Returns the thread (tests join it). Errors are logged by type only.
+    A question in the first seconds after start may wait for the voice to finish loading
+    (the Tts lock is held while it loads)."""
+    def run():
+        for text, lang in (("Hallo.", "de"), ("Hello.", "en")):
+            try:
+                tts.synthesize(text, lang)
+                print(f"deskhub-voice: TTS warm {lang}", file=sys.stderr, flush=True)
+            except Exception as e:
+                print(f"deskhub-voice: TTS warm-up failed ({lang}): {type(e).__name__}",
+                      file=sys.stderr, flush=True)
+
+    thread = threading.Thread(target=run, daemon=True, name="tts-warm")
+    thread.start()
+    return thread
+
+
 class Memory:
     """Last few question/answer turns, RAM only, dropped after ttl seconds."""
 
@@ -527,10 +873,12 @@ class Memory:
             self._prune()
             self.turns.append((self.clock(), question, answer, language))
 
-    def history(self) -> list:
+    def history(self, language=None) -> list:
+        """Turns in this language only (None: all): a small model copies earlier answers'
+        language otherwise."""
         with self.lock:
             self._prune()
-            return [(q, a) for _ts, q, a, _l in self.turns]
+            return [(q, a) for _ts, q, a, l in self.turns if language is None or l == language]
 
     def last_language(self):
         with self.lock:
@@ -562,9 +910,12 @@ def answer_question(cfg, text, lang, ctx, memory, chat=ollama_chat, deadline=Non
     """Return (answer, timer_seconds or None, tool names). Raises LlmError.
 
     deadline (clock() time): each Ollama round gets only the time that is left.
+    Weather questions with board weather get a fixed sentence: no Ollama call, no timer.
     """
-    messages = [{"role": "system", "content": build_system_prompt(lang, ctx)}]
-    for q, a in memory.history():
+    if is_weather_question(text) and has_weather(ctx):
+        return weather_answer(ctx, lang, text), None, ["weather"]
+    messages = [{"role": "system", "content": build_system_prompt(lang, ctx, text)}]
+    for q, a in memory.history(lang):
         messages.append({"role": "user", "content": q})
         messages.append({"role": "assistant", "content": a})
     if messages[1:]:
@@ -582,7 +933,7 @@ def answer_question(cfg, text, lang, ctx, memory, chat=ollama_chat, deadline=Non
             fn = call.get("function") if isinstance(call, dict) else None
             fn = fn if isinstance(fn, dict) else {}
             name = fn.get("name")
-            result, t = run_tool(name, fn.get("arguments"), ctx)
+            result, t = run_tool(name, fn.get("arguments"))
             used.append(str(name)[:40])
             if t is not None:
                 timer = t
@@ -614,17 +965,28 @@ def strip_for_tts(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
+def resample_fft(x, rate, to=TTS_RATE):
+    """Bandlimited resample by FFT: keep the spectrum up to the new Nyquist, pad or cut the rest."""
+    if rate == to:
+        return x
+    n = max(1, int(round(len(x) * to / rate)))
+    spec = np.fft.rfft(x)
+    keep = n // 2 + 1
+    spec = spec[:keep] if len(spec) >= keep else np.pad(spec, (0, keep - len(spec)))
+    return np.fft.irfft(spec, n) * (n / len(x))
+
+
 def to_pcm16k(audio, rate) -> bytes:
-    """Float mono at rate -> s16le 16 kHz (numpy linear resample), clamped, capped at 15 s."""
+    """Float mono at rate -> s16le 16 kHz (FFT resample), peak-normalized to TTS_PEAK, capped at 15 s."""
     audio = np.asarray(audio, dtype=np.float32).reshape(-1)
     audio = audio[: int(TTS_MAX_SECS * rate)]
     if len(audio) == 0:
         return b""
-    if rate != TTS_RATE:
-        n = min(int(round(len(audio) * TTS_RATE / rate)), TTS_MAX_SECS * TTS_RATE)
-        x = np.arange(n, dtype=np.float64) * (rate / TTS_RATE)
-        audio = np.interp(x, np.arange(len(audio)), audio).astype(np.float32)
+    audio = resample_fft(audio.astype(np.float64), rate).astype(np.float32)
     audio = audio[: TTS_MAX_SECS * TTS_RATE]
+    peak = float(np.max(np.abs(audio))) if len(audio) else 0.0
+    if peak >= 1e-4:  # silence stays silent
+        audio = audio * np.float32(TTS_PEAK / peak)
     return (np.clip(audio, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
 
 
@@ -634,31 +996,135 @@ def piper_load(path):
     return PiperVoice.load(path)
 
 
-class Tts:
-    """Piper voices per language (de -> thorsten, anything else -> lessac), loaded on first use."""
+def supertonic_required_files(model_dir, voice):
+    return [os.path.join(model_dir, p) for p in (
+        "onnx/duration_predictor.onnx", "onnx/text_encoder.onnx",
+        "onnx/vector_estimator.onnx", "onnx/vocoder.onnx",
+        "onnx/tts.json", "onnx/unicode_indexer.json",
+        os.path.join("voice_styles", voice + ".json"))]
 
-    def __init__(self, voice_dir=None, loader=piper_load):
+
+def trim_silence(wav, rate) -> np.ndarray:
+    """Cut leading and trailing silence: a 10 ms window counts as speech at >= 1 % of the peak.
+    TRIM_MARGIN is kept on each side. A segment with no speech comes back empty."""
+    wav = np.asarray(wav, dtype=np.float32).reshape(-1)
+    if wav.size == 0:
+        return wav
+    mag = np.abs(wav)
+    peak = float(mag.max())
+    if peak < 1e-4:
+        return wav[:0]
+    win = max(1, int(round(TRIM_WINDOW * rate)))
+    n = -(-wav.size // win)
+    padded = np.zeros(n * win, dtype=np.float32)
+    padded[:wav.size] = mag
+    env = padded.reshape(n, win).max(axis=1)
+    thr = TRIM_THRESHOLD * peak
+    active = np.flatnonzero(env >= thr)
+    first_win, last_win = int(active[0]), int(active[-1])
+    # the edge windows are searched sample by sample, so the margin is measured from the speech
+    head = np.flatnonzero(mag[first_win * win:(first_win + 1) * win] >= thr)
+    tail = np.flatnonzero(mag[last_win * win:(last_win + 1) * win] >= thr)
+    first = first_win * win + int(head[0])
+    last = last_win * win + int(tail[-1])
+    margin = int(round(TRIM_MARGIN * rate))
+    return wav[max(0, first - margin):min(wav.size, last + 1 + margin)]
+
+
+class SupertonicVoice:
+    """A loaded Supertonic model with one voice style; synthesize -> (float audio, rate)."""
+
+    def __init__(self, engine, style):
+        self.engine = engine
+        self.style = style
+
+    def synthesize(self, text, lang, cancel=None):
+        """One engine call per segment (speech_segments). Each segment's own lead and trail
+        silence is trimmed (trim_silence), then the configured pause is added. The gap between
+        two words is TRIM_MARGIN + inserted + TRIM_MARGIN = the pause. The loop stops before the
+        next segment once cancel (threading.Event) is set, so the Tts lock is released early."""
+        rate = int(self.engine.sample_rate)
+        pieces = []
+        for seg, pause in speech_segments(text):
+            if cancel is not None and cancel.is_set():
+                break
+            wav, _duration = self.engine.synthesize(
+                seg, self.style, total_steps=SUPERTONIC_STEPS, speed=SUPERTONIC_SPEED, lang=lang)
+            piece = trim_silence(wav, rate)
+            if not len(piece):
+                continue   # nothing audible: no pause for it either
+            pieces.append(piece)
+            gap = max(0.0, pause - 2 * TRIM_MARGIN)
+            if pause and gap:
+                pieces.append(np.zeros(int(round(gap * rate)), dtype=np.float32))
+        audio = np.concatenate(pieces) if pieces else np.zeros(0, dtype=np.float32)
+        return audio, rate
+
+
+def supertonic_load(model_dir, voice):
+    """Load Supertonic from local files only. The package would download missing files itself,
+    so check them first and fail instead of reaching for the network."""
+    missing = [p for p in supertonic_required_files(model_dir, voice) if not os.path.isfile(p)]
+    if missing:
+        raise FileNotFoundError("supertonic model files missing")
+    os.environ.setdefault("HF_HUB_OFFLINE", "1")  # never reach the network for model files
+    from supertonic import TTS  # lazy: only needed when German uses Supertonic
+
+    engine = TTS(model=SUPERTONIC_MODEL, model_dir=model_dir, auto_download=False,
+                 intra_op_num_threads=4)
+    return SupertonicVoice(engine, engine.get_voice_style(voice))
+
+
+class Tts:
+    """German: Supertonic (default) or Piper kerstin; English: Piper lessac-high.
+
+    Voices load on first use. One synth at a time (lock); lock_timeout bounds the wait.
+    """
+
+    def __init__(self, voice_dir=None, loader=piper_load, de_engine=None, de_voice=None,
+                 supertonic_dir=None, supertonic_loader=supertonic_load):
         self.voice_dir = voice_dir or os.environ.get(
             "DESKHUB_VOICE_PIPER_DIR", "/var/lib/deskhub-voice/piper")
         self.loader = loader
+        self.supertonic_loader = supertonic_loader
+        engine = (de_engine or os.environ.get("DESKHUB_VOICE_DE_ENGINE") or "supertonic").strip().lower()
+        if engine not in DE_ENGINES:
+            print("deskhub-voice: unknown DESKHUB_VOICE_DE_ENGINE, using supertonic",
+                  file=sys.stderr, flush=True)
+            engine = "supertonic"
+        self.de_engine = engine
+        self.de_voice = (de_voice or os.environ.get("DESKHUB_VOICE_DE_VOICE")
+                         or DE_DEFAULT_VOICE[engine])
+        self.supertonic_dir = supertonic_dir or os.environ.get(
+            "DESKHUB_VOICE_SUPERTONIC_DIR", SUPERTONIC_DIR)
         self.voices = {}
         self.lock = threading.Lock()
 
-    @staticmethod
-    def voice_name(lang) -> str:
-        return PIPER_VOICES["de"] if lang == "de" else PIPER_VOICES["en"]
+    def voice_key(self, lang):
+        """(engine, voice name) for a language."""
+        if lang == "de":
+            return self.de_engine, self.de_voice
+        return "piper", PIPER_VOICES["en"]
 
-    def synthesize(self, text, lang, lock_timeout=None):
-        """Return (float32 mono audio, sample rate). lock_timeout: s to wait for an earlier synth."""
-        name = self.voice_name(lang)
+    def synthesize(self, text, lang, lock_timeout=None, cancel=None):
+        """Return (float32 mono audio, sample rate). lock_timeout: s to wait for an earlier synth.
+        cancel: threading.Event; Supertonic stops at the next segment once it is set."""
+        engine, name = self.voice_key(lang)
         wait = -1 if lock_timeout is None else max(0.0, lock_timeout)
         if not self.lock.acquire(timeout=wait):
             raise TimeoutError("tts busy")
         try:
-            voice = self.voices.get(name)
+            voice = self.voices.get((engine, name))
             if voice is None:
-                voice = self.loader(os.path.join(self.voice_dir, name + ".onnx"))
-                self.voices[name] = voice
+                if engine == "supertonic":
+                    voice = self.supertonic_loader(self.supertonic_dir, name)
+                else:
+                    voice = self.loader(os.path.join(self.voice_dir, name + ".onnx"))
+                self.voices[(engine, name)] = voice
+            if engine == "supertonic":
+                if isinstance(voice, SupertonicVoice):
+                    return voice.synthesize(text, "de", cancel=cancel)
+                return voice.synthesize(text, "de")
             chunks = list(voice.synthesize(text))
         finally:
             self.lock.release()
@@ -666,6 +1132,86 @@ class Tts:
             return np.zeros(0, dtype=np.float32), TTS_RATE
         audio = np.concatenate([np.asarray(c.audio_float_array, dtype=np.float32) for c in chunks])
         return audio, int(chunks[0].sample_rate)
+
+
+SPEECH_UNITS = {
+    "de": (("°F", " Grad Fahrenheit"), ("°C", " Grad"), ("°", " Grad"),
+           ("km/h", " Kilometer pro Stunde"), ("mph", " Meilen pro Stunde"), ("%", " Prozent")),
+    "en": (("°F", " degrees Fahrenheit"), ("°C", " degrees"), ("°", " degrees"),
+           ("km/h", " kilometers per hour"), ("mph", " miles per hour"), ("%", " percent")),
+}
+
+
+SPEECH_RANGE = {"de": " bis ", "en": " to "}
+
+
+def speech_text(text, lang) -> str:
+    """Spell out units, ranges and minus signs for the voice. The displayed answer is not changed."""
+    lang = "de" if lang == "de" else "en"
+    out = str(text).replace("−", "-")  # U+2212 minus is read like "-"
+    # standalone 1-3 digit ranges only: "3-8" -> "3 bis 8", but "2026-12-02" stays
+    out = re.sub(r"(?<![\d-])(\d{1,3})[-–](\d{1,3})(?![\d-])",
+                 lambda m: f"{m.group(1)}{SPEECH_RANGE[lang]}{m.group(2)}", out)
+    for sym, word in SPEECH_UNITS[lang]:
+        out = re.sub(r"\s*" + re.escape(sym), word, out)
+    out = re.sub(r"(?<!\S)-(?=\d)", "minus ", out)  # "-3", not a range
+    return re.sub(r"\s+", " ", out).strip()
+
+
+PAUSE_SENTENCE = 0.15  # s between segments after . ! ? (the voice's own lead/trail is trimmed)
+PAUSE_CLAUSE = 0.06    # s between segments after , ;
+SEGMENT_MIN_WORDS = 3  # shorter pieces are merged into the next segment (fewer engine calls)
+TRIM_THRESHOLD = 0.005  # a 10 ms window counts as speech at >= 0.5 % of the segment peak
+                        # (low, so quiet final consonants like "t"/"s" stay)
+TRIM_WINDOW = 0.010
+TRIM_MARGIN = 0.020    # kept on each side of the speech so consonants are not clipped
+SPEECH_ABBREV = {"z.", "b.", "nr.", "ca.", "bzw.", "usw.", "dr.", "e.g.", "i.e.", "etc.",
+                 "u.a.", "d.h.", "z.b."}
+
+
+def _sentence_cuts(text) -> list:
+    """Positions after . ! ? , ; that end a piece: followed by space or the end, not inside numbers
+    ("3,5", "12.5") and not after a known abbreviation ("z. B.", "usw.")."""
+    cuts = []
+    for m in re.finditer(r"[.!?,;](?=\s|$)", text):
+        if m.group() == ".":
+            word = re.search(r"(\S*)$", text[:m.start()]).group(1).lower() + "."
+            if word in SPEECH_ABBREV:
+                continue
+        cuts.append(m.end())
+    return cuts
+
+
+def speech_segments(text) -> list:
+    """Split speech text into (segment, pause s after it). No pause after the last segment.
+    Pieces under SEGMENT_MIN_WORDS words join the next piece (the last one joins the previous)."""
+    text = str(text)
+    bounds = [0] + _sentence_cuts(text)
+    items = []
+    for i, start in enumerate(bounds):
+        end = bounds[i + 1] if i + 1 < len(bounds) else len(text)
+        part = text[start:end].strip()
+        if not part or not any(ch.isalnum() for ch in part):
+            continue
+        pause = PAUSE_SENTENCE if part[-1] in ".!?" else PAUSE_CLAUSE if part[-1] in ",;" else 0.0
+        items.append((part, pause))
+    segs = []
+    carry = ""
+    for part, pause in items:
+        joined = f"{carry} {part}".strip() if carry else part
+        if len(joined.split()) < SEGMENT_MIN_WORDS:
+            carry = joined
+            continue
+        segs.append([joined, pause])
+        carry = ""
+    if carry:
+        if segs:
+            segs[-1] = [f"{segs[-1][0]} {carry}", 0.0]
+        else:
+            segs.append([carry, 0.0])
+    if segs:
+        segs[-1][1] = 0.0
+    return [(s, p) for s, p in segs]
 
 
 def speak(tts, text, lang, timeout=None):
@@ -676,14 +1222,16 @@ def speak(tts, text, lang, timeout=None):
     """
     if tts is None:
         return None
+    text = speech_text(text, lang)
     result = {}
+    cancel = threading.Event()  # set on timeout: the synth stops at its next segment
 
     def work():
         try:
             if timeout is None:
-                audio, rate = tts.synthesize(text, lang)
+                audio, rate = tts.synthesize(text, lang, cancel=cancel)
             else:
-                audio, rate = tts.synthesize(text, lang, lock_timeout=timeout)
+                audio, rate = tts.synthesize(text, lang, lock_timeout=timeout, cancel=cancel)
             pcm = to_pcm16k(audio, rate)
             result["audio"] = base64.b64encode(pcm).decode("ascii") if pcm else None
         except Exception as e:
@@ -693,6 +1241,7 @@ def speak(tts, text, lang, timeout=None):
     worker.start()
     worker.join(timeout)
     if worker.is_alive():
+        cancel.set()
         print("voice: tts skipped: deadline", file=sys.stderr, flush=True)
         return None
     if result.get("error") == "TimeoutError":   # an earlier synth still holds the voice
@@ -981,11 +1530,13 @@ def main() -> int:
               f"{os.environ.get('DESKHUB_VOICE_MODEL', 'small')}", file=sys.stderr, flush=True)
     answers = os.environ.get("DESKHUB_VOICE_ANSWERS", "1").strip() != "0"
     llm = llm_config()
+    tts = Tts()
     srv = make_server((host or "0.0.0.0", int(port)), token, model, detector, langs, debug_dir,
-                      whisper_url, answers=answers, llm=llm)
+                      whisper_url, answers=answers, llm=llm, tts=tts)
     if answers:
         print(f"deskhub-voice: answers ON: {llm['model']} at {llm['url']}", file=sys.stderr, flush=True)
         warm_llm(llm)
+        warm_tts(tts)
     if debug_dir:
         print(f"deskhub-voice: debug saving ON: {debug_dir} (audio+text kept 24 h)",
               file=sys.stderr, flush=True)
