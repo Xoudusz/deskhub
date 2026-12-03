@@ -21,7 +21,7 @@ import threading
 import time
 import urllib.request
 import wave
-from collections import deque
+from collections import OrderedDict, deque
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -364,6 +364,8 @@ MEMORY_TURNS = 3
 MEMORY_TTL = 300  # s
 SHORT_WORDS = 3   # fewer words reuse the previous turn's language
 TIMER_MAX = 86400
+TTS_CACHE_MAX = 64  # TTS results kept in RAM (timer confirmations, repeated answers)
+TTS_CACHE_MAX_BYTES = 32 * 1024 * 1024  # float32 audio; the oldest go first past this
 TTS_RATE = 16000
 TTS_MAX_SECS = 15
 TTS_PEAK = 0.5  # -6 dBFS: every answer leaves the service at the same level
@@ -545,6 +547,177 @@ def tool_start_timer(args):
     if not isinstance(sec, int) or isinstance(sec, bool) or not 1 <= sec <= TIMER_MAX:
         return {"error": f"seconds must be a whole number from 1 to {TIMER_MAX}"}, None
     return {"ok": True, "seconds": sec}, sec
+
+
+# Timer fast path: "Stell einen Timer auf 5 Minuten" is answered without the LLM.
+DE_ARTICLES = {"ein", "eine", "einen", "einem", "einer", "eines"}
+ARTICLES = DE_ARTICLES | {"a", "an"}
+HALF_WORDS = {"halbe", "halben", "halber", "halbes", "half"}
+DE_NUM_UNITS = {"null": 0, "eins": 1, "ein": 1, "eine": 1, "einen": 1, "einem": 1, "einer": 1,
+                "eines": 1, "zwei": 2, "drei": 3, "vier": 4, "fünf": 5, "funf": 5, "sechs": 6,
+                "sieben": 7, "acht": 8, "neun": 9}
+DE_NUM_TEENS = {"zehn": 10, "elf": 11, "zwölf": 12, "zwolf": 12, "dreizehn": 13, "vierzehn": 14,
+                "fünfzehn": 15, "funfzehn": 15, "sechzehn": 16, "siebzehn": 17, "achtzehn": 18,
+                "neunzehn": 19}
+DE_NUM_TENS = {"zwanzig": 20, "dreißig": 30, "dreissig": 30, "vierzig": 40, "fünfzig": 50,
+               "funfzig": 50, "sechzig": 60, "siebzig": 70, "achtzig": 80, "neunzig": 90}
+EN_NUM_WORDS = {"zero": 0, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6,
+                "seven": 7, "eight": 8, "nine": 9, "ten": 10, "eleven": 11, "twelve": 12,
+                "thirteen": 13, "fourteen": 14, "fifteen": 15, "sixteen": 16, "seventeen": 17,
+                "eighteen": 18, "nineteen": 19, "twenty": 20, "thirty": 30, "forty": 40,
+                "fifty": 50, "sixty": 60, "seventy": 70, "eighty": 80, "ninety": 90}
+TIMER_UNIT_SECS = {"sek": 1, "sekunde": 1, "sekunden": 1, "sec": 1, "secs": 1, "second": 1,
+                   "seconds": 1, "min": 60, "mins": 60, "minute": 60, "minuten": 60,
+                   "minutes": 60, "std": 3600, "stunde": 3600, "stunden": 3600,
+                   "h": 3600, "hr": 3600, "hrs": 3600, "hour": 3600, "hours": 3600}
+TIMER_WORD_RE = re.compile(r"\b(?:timer|countdown)\b")
+TIMER_LEAD_RE = re.compile(r"\s*(?:timer|countdown)\b")  # "Timer fünf Minuten"
+START_VERB_RE = re.compile(r"\b(?:stell\w*|start\w*|setz\w*|mach\w*|set|begin\w*)\b")
+TIMER_STOP_RE = re.compile(
+    r"\b(?:stopp\w*|stop\w*|abbrech\w*|lösch\w*|beend\w*|pausier\w*|cancel\w*|delete|end|"
+    r"ab|aus|abschalt\w*|ausschalt\w*|off|nicht|kein\w*|don'?t|do not|not|"
+    r"wie lange|wie viel\w*|wieviel\w*|how long|how much|remaining|verbleib\w*|übrig\w*|"
+    r"restzeit|läuft|laufen|left|noch|minus)\b")
+TIMER_BETWEEN_RE = re.compile(r"\b(?:bis|oder|zwischen|or|between)\b")
+# hyphen-minus, hyphen, non-breaking hyphen, dashes, minus sign, fullwidth/small variants
+DASH_CLASS = "[" + re.escape("-‐‑‒–—−﹣－") + "]"
+DASH_BEFORE_DIGIT_RE = re.compile(DASH_CLASS + r"\s*\d")
+DASH_BETWEEN_DIGITS_RE = re.compile(r"\d\s*" + DASH_CLASS + r"\s*\d")
+DE_THOUSANDS_RE = re.compile(r"\d{1,3}(?:\.\d{3})+")  # "1.000" is one thousand, not 1.0
+
+
+def _de_number(tok):
+    """German number word 0-99 incl. compounds ("fünfundzwanzig"), else None."""
+    if tok in DE_NUM_UNITS:
+        return DE_NUM_UNITS[tok]
+    if tok in DE_NUM_TEENS:
+        return DE_NUM_TEENS[tok]
+    if tok in DE_NUM_TENS:
+        return DE_NUM_TENS[tok]
+    for tens, value in DE_NUM_TENS.items():
+        if tok.endswith(tens) and tok[:-len(tens)].endswith("und"):
+            unit = tok[:-len(tens) - 3]
+            if unit in DE_NUM_UNITS and 1 <= DE_NUM_UNITS[unit] <= 9:
+                return value + DE_NUM_UNITS[unit]
+    return None
+
+
+def _timer_number(toks, i, lang):
+    """(value, tokens used) for a number at toks[i], else None."""
+    tok = toks[i]
+    nxt = toks[i + 1] if i + 1 < len(toks) else ""
+    if re.fullmatch(r"\d+(?:\.\d+)?", tok):
+        return float(tok), 1
+    if tok in ("eineinhalb", "anderthalb", "einhalb"):
+        return 1.5, 1
+    if tok in ARTICLES and nxt in HALF_WORDS:  # "eine halbe Stunde", "a half hour"
+        return 0.5, 2
+    if tok in HALF_WORDS:
+        return 0.5, 1
+    if lang == "de":
+        value = _de_number(tok)
+        return (value, 1) if value is not None else None
+    if tok in ("a", "an"):
+        return 1, 1
+    if tok in EN_NUM_WORDS:  # "twenty five" / "twenty-five" (hyphen is split before)
+        value = EN_NUM_WORDS[tok]
+        if value >= 20 and value % 10 == 0 and nxt in EN_NUM_WORDS and 1 <= EN_NUM_WORDS[nxt] <= 9:
+            return value + EN_NUM_WORDS[nxt], 2
+        return value, 1
+    return None
+
+
+def _timer_segment(toks, i, lang):
+    """(seconds, index after) for "number unit" at toks[i] (with "und a half" added), else None."""
+    num = _timer_number(toks, i, lang)
+    if num is None:
+        return None
+    value, j = num[0], i + num[1]
+    if toks[i] in HALF_WORDS and j + 1 < len(toks) and toks[j] in ARTICLES \
+            and toks[j + 1] in TIMER_UNIT_SECS:  # "half an hour"
+        j += 1
+    if j >= len(toks) or toks[j] not in TIMER_UNIT_SECS:
+        return None
+    unit = TIMER_UNIT_SECS[toks[j]]
+    j += 1
+    secs = value * unit
+    if j + 2 < len(toks) and toks[j] in ("und", "and") and toks[j + 1] in ARTICLES \
+            and toks[j + 2] in HALF_WORDS:  # "an hour and a half"
+        secs += unit / 2
+        j += 3
+    return secs, j
+
+
+def parse_timer(text, lang):
+    """Seconds for a request to START a timer with a clear duration, else None (LLM path).
+    No unit, questions about the timer, stop/cancel words and out-of-range values give None."""
+    if not isinstance(text, str):
+        return None
+    raw = text.strip()
+    if raw.endswith("?"):  # questions go to the model
+        return None
+    low = raw.lower().replace(",", ".")
+    if DASH_BEFORE_DIGIT_RE.search(low) or DASH_BETWEEN_DIGITS_RE.search(low):  # "-5", "5-10"
+        return None
+    if lang == "de" and DE_THOUSANDS_RE.search(low):
+        return None
+    if TIMER_BETWEEN_RE.search(low):  # ranges and alternatives: not one duration
+        return None
+    if not (TIMER_LEAD_RE.match(low) or (START_VERB_RE.search(low) and TIMER_WORD_RE.search(low))):
+        return None
+    if TIMER_STOP_RE.search(low):
+        return None
+    low = re.sub(DASH_CLASS, " ", low)  # "5-Minuten-Timer" reads as "5 Minuten Timer"
+    toks = re.findall(r"\d+(?:\.\d+)?|[^\W\d_]+", low)
+    start = None
+    for i in range(len(toks)):
+        found = _timer_segment(toks, i, lang)
+        if found is not None:
+            start = i
+            break
+    if start is None:
+        return None
+    total, j = found
+    consumed = set(range(start, j))
+    while True:  # more of the same timer: "1 Stunde 30 Minuten", "zwei Minuten und dreißig Sekunden"
+        k = j + 1 if j < len(toks) and toks[j] in ("und", "and") else j
+        nxt = _timer_segment(toks, k, lang) if k < len(toks) else None
+        if nxt is None:
+            break
+        if k != j:
+            consumed.add(j)  # the connector
+        total += nxt[0]
+        consumed.update(range(k, nxt[1]))
+        j = nxt[1]
+    for idx, tok in enumerate(toks):  # any other number is a second duration or a range: unclear
+        if idx not in consumed and tok not in ARTICLES and _timer_number(toks, idx, lang) is not None:
+            return None
+    if abs(total - round(total)) > 1e-9:
+        return None
+    secs = int(round(total))
+    return secs if 1 <= secs <= TIMER_MAX else None
+
+
+TIMER_UNIT_NAMES = {
+    "de": (("Stunde", "Stunden"), ("Minute", "Minuten"), ("Sekunde", "Sekunden")),
+    "en": (("hour", "hours"), ("minute", "minutes"), ("second", "seconds")),
+}
+
+
+def timer_confirmation(seconds, lang) -> str:
+    """Spoken and shown confirmation: "Timer für 1 Minute und 30 Sekunden, ab jetzt." /
+    "1 minute 30 second timer, starting now." """
+    hours, rest = divmod(int(seconds), 3600)
+    mins, secs = divmod(rest, 60)
+    values = (hours, mins, secs)
+    if lang == "de":
+        names = TIMER_UNIT_NAMES["de"]
+        parts = [f"{v} {sg if v == 1 else pl}" for v, (sg, pl) in zip(values, names) if v]
+        joined = parts[0] if len(parts) == 1 else ", ".join(parts[:-1]) + " und " + parts[-1]
+        return f"Timer für {joined}, ab jetzt."
+    # English compound: "5 minute timer", "1 minute 30 second timer" (unit name stays singular)
+    parts = [f"{v} {sg}" for v, (sg, _pl) in zip(values, TIMER_UNIT_NAMES["en"]) if v]
+    return f"{' '.join(parts)} timer, starting now."
 
 
 WEATHER_LABELS = {
@@ -972,6 +1145,40 @@ def warm_tts(tts):
     return thread
 
 
+PREWARM_TIMER_MINUTES = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 15, 20, 25, 30, 45, 60)
+PREWARM_RETRY_SECS = 1.0  # a busy voice: retry the prewarm item after this
+
+
+def prewarm_timer_tts(tts, after=None):
+    """Synthesize the timer confirmations (both languages) into the Tts cache.
+    Runs in a background thread that waits for `after` (the warm_tts thread) first.
+    Returns the thread. Errors are logged by type only."""
+    def run():
+        if after is not None:
+            after.join()
+        pending = [(speech_text(timer_confirmation(m * 60, lang), lang), lang)
+                   for m in PREWARM_TIMER_MINUTES for lang in ("de", "en")]
+        while pending:
+            busy = []
+            for text, lang in pending:
+                if tts.is_cached(text, lang):
+                    continue
+                try:
+                    tts.synthesize(text, lang, lock_timeout=0)  # never wait behind a live answer
+                except TimeoutError:
+                    busy.append((text, lang))  # voice in use: try this item again later
+                except Exception as e:
+                    print(f"deskhub-voice: timer prewarm failed ({lang}): {type(e).__name__}",
+                          file=sys.stderr, flush=True)
+            pending = busy
+            if pending:
+                time.sleep(PREWARM_RETRY_SECS)
+
+    thread = threading.Thread(target=run, daemon=True, name="tts-prewarm")
+    thread.start()
+    return thread
+
+
 class Memory:
     """Last few question/answer turns, RAM only, dropped after ttl seconds."""
 
@@ -1032,7 +1239,10 @@ def answer_question(cfg, text, lang, ctx, memory, chat=ollama_chat, deadline=Non
     """
     if is_weather_question(text) and has_weather(ctx):
         return weather_answer(ctx, lang, text), None, ["weather"]
-    messages = [{"role": "system", "content": build_system_prompt(lang, ctx, text)}]
+    timer = parse_timer(text, lang)
+    if timer is not None:  # a clear timer request: no LLM call
+        return timer_confirmation(timer, lang), timer, ["start_timer"]
+    messages =[{"role": "system", "content": build_system_prompt(lang, ctx, text)}]
     for q, a in memory.history(lang):
         messages.append({"role": "user", "content": q})
         messages.append({"role": "assistant", "content": a})
@@ -1217,6 +1427,8 @@ class Tts:
             "DESKHUB_VOICE_SUPERTONIC_DIR", SUPERTONIC_DIR)
         self.voices = {}
         self.lock = threading.Lock()
+        self.cache = OrderedDict()  # (engine, voice, final speech text) -> (audio, rate), LRU
+        self.cache_bytes = 0
 
     def voice_key(self, lang):
         """(engine, voice name) for a language."""
@@ -1224,14 +1436,37 @@ class Tts:
             return self.de_engine, self.de_voice
         return "piper", PIPER_VOICES["en"]
 
+    def is_cached(self, text, lang):
+        """True when this text is already in the cache (no lock: a hint for prewarm only)."""
+        engine, name = self.voice_key(lang)
+        return (engine, name, text) in self.cache
+
+    def _cache_put(self, key, res):
+        """Caller holds self.lock. Keeps at most TTS_CACHE_MAX entries and TTS_CACHE_MAX_BYTES."""
+        old = self.cache.pop(key, None)
+        if old is not None:
+            self.cache_bytes -= old[0].nbytes
+        self.cache[key] = res
+        self.cache_bytes += res[0].nbytes
+        while self.cache and (len(self.cache) > TTS_CACHE_MAX or
+                              self.cache_bytes > TTS_CACHE_MAX_BYTES):
+            _k, dropped = self.cache.popitem(last=False)
+            self.cache_bytes -= dropped[0].nbytes
+
     def synthesize(self, text, lang, lock_timeout=None, cancel=None):
         """Return (float32 mono audio, sample rate). lock_timeout: s to wait for an earlier synth.
-        cancel: threading.Event; Supertonic stops at the next segment once it is set."""
+        cancel: threading.Event; Supertonic stops at the next segment once it is set.
+        Results are cached (LRU, TTS_CACHE_MAX); a cached text is returned without a synth."""
         engine, name = self.voice_key(lang)
+        key = (engine, name, text)
         wait = -1 if lock_timeout is None else max(0.0, lock_timeout)
         if not self.lock.acquire(timeout=wait):
             raise TimeoutError("tts busy")
         try:
+            hit = self.cache.get(key)
+            if hit is not None:
+                self.cache.move_to_end(key)
+                return hit
             voice = self.voices.get((engine, name))
             if voice is None:
                 if engine == "supertonic":
@@ -1241,15 +1476,22 @@ class Tts:
                 self.voices[(engine, name)] = voice
             if engine == "supertonic":
                 if isinstance(voice, SupertonicVoice):
-                    return voice.synthesize(text, "de", cancel=cancel)
-                return voice.synthesize(text, "de")
-            chunks = list(voice.synthesize(text))
+                    res = voice.synthesize(text, "de", cancel=cancel)
+                else:
+                    res = voice.synthesize(text, "de")
+            else:
+                chunks = list(voice.synthesize(text))
+                if not chunks:
+                    res = (np.zeros(0, dtype=np.float32), TTS_RATE)
+                else:
+                    audio = np.concatenate(
+                        [np.asarray(c.audio_float_array, dtype=np.float32) for c in chunks])
+                    res = (audio, int(chunks[0].sample_rate))
+            if cancel is None or not cancel.is_set():  # a cut-off synth is not cached
+                self._cache_put(key, res)
+            return res
         finally:
             self.lock.release()
-        if not chunks:
-            return np.zeros(0, dtype=np.float32), TTS_RATE
-        audio = np.concatenate([np.asarray(c.audio_float_array, dtype=np.float32) for c in chunks])
-        return audio, int(chunks[0].sample_rate)
 
 
 SPEECH_UNITS = {
@@ -1261,12 +1503,16 @@ SPEECH_UNITS = {
 
 
 SPEECH_RANGE = {"de": " bis ", "en": " to "}
+DE_SPEECH = {"timer": "Taimer", "timers": "Taimers", "timern": "Taimern"}  # German TTS only
+DE_SPEECH_RE = re.compile(r"\b(?:timer|timers|timern)\b", re.IGNORECASE)
 
 
 def speech_text(text, lang) -> str:
     """Spell out units, ranges and minus signs for the voice. The displayed answer is not changed."""
     lang = "de" if lang == "de" else "en"
     out = str(text).replace("−", "-")  # U+2212 minus is read like "-"
+    if lang == "de":
+        out = DE_SPEECH_RE.sub(lambda m: DE_SPEECH[m.group(0).lower()], out)
     # standalone 1-3 digit ranges only: "3-8" -> "3 bis 8", but "2026-12-02" stays
     out = re.sub(r"(?<![\d-])(\d{1,3})[-–](\d{1,3})(?![\d-])",
                  lambda m: f"{m.group(1)}{SPEECH_RANGE[lang]}{m.group(2)}", out)
@@ -1654,7 +1900,7 @@ def main() -> int:
     if answers:
         print(f"deskhub-voice: answers ON: {llm['model']} at {llm['url']}", file=sys.stderr, flush=True)
         warm_llm(llm)
-        warm_tts(tts)
+        prewarm_timer_tts(tts, after=warm_tts(tts))
     if debug_dir:
         print(f"deskhub-voice: debug saving ON: {debug_dir} (audio+text kept 24 h)",
               file=sys.stderr, flush=True)

@@ -650,7 +650,8 @@ def test_answer_plain(answer_env):
     assert tts.calls == [("Es ist zehn Uhr.", "de")]
 
 
-def test_answer_start_timer(answer_env):
+def test_answer_start_timer(answer_env, monkeypatch):
+    monkeypatch.setattr(dv, "parse_timer", lambda *a, **k: None)  # LLM tool path
     srv, fo = answer_env([tool_call("start_timer", {"seconds": 120}), say("Timer for two minutes started.")])
     code, body = ask(srv, "Set a timer for two minutes", "en")
     assert code == 200 and body["timer_seconds"] == 120
@@ -1424,7 +1425,8 @@ def timed_chat(timeouts):
     return chat
 
 
-def test_deadline_round2_gets_rest_and_tts_skipped(answer_env):
+def test_deadline_round2_gets_rest_and_tts_skipped(answer_env, monkeypatch):
+    monkeypatch.setattr(dv, "parse_timer", lambda *a, **k: None)  # LLM tool path
     clk = Clock()
     tts = FakeTts()
     timeouts = []
@@ -1441,7 +1443,8 @@ def test_deadline_round2_gets_rest_and_tts_skipped(answer_env):
     assert timeouts == [30, pytest.approx(10.0)]  # min(40, 30), then the 10 s left
 
 
-def test_deadline_no_budget_for_round2_502(answer_env):
+def test_deadline_no_budget_for_round2_502(answer_env, monkeypatch):
+    monkeypatch.setattr(dv, "parse_timer", lambda *a, **k: None)  # LLM tool path
     clk = Clock()
 
     def on_call(n):
@@ -1567,3 +1570,223 @@ def test_weather_answer_unknown_cond_and_missing_fields():
                              "What's the weather tomorrow?") == "Tomorrow there will be rain."
     assert dv.weather_answer({"weather": {"tomorrow": {"precip": 70}}}, "de",
                              "Wie wird das Wetter morgen?") == "Dafür habe ich keine Wetterdaten."
+
+
+# --- timer fast path (no LLM), confirmation wording, TTS cache, German lexicon ---
+
+
+@pytest.mark.parametrize("text,lang,want", [
+    ("Stell einen Timer auf 5 Minuten", "de", 300),
+    ("Timer für 5 Minuten", "de", 300),
+    ("Stell einen Timer auf fünf Minuten.", "de", 300),
+    ("STELL EINEN TIMER AUF 3 MINUTEN", "de", 180),
+    ("Stell einen Timer auf eine Minute", "de", 60),
+    ("Stell einen Timer auf einundzwanzig Sekunden", "de", 21),
+    ("Timer auf fünfundzwanzig Minuten", "de", 1500),
+    ("Stell einen Timer auf zwanzig Minuten", "de", 1200),
+    ("Stell einen Timer auf 1 Stunde 30 Minuten", "de", 5400),
+    ("Stell einen Timer auf zwei Minuten und dreißig Sekunden", "de", 150),
+    ("Stell einen Timer auf eine halbe Stunde", "de", 1800),
+    ("Stell einen Timer auf eineinhalb Stunden", "de", 5400),
+    ("Stell einen Timer auf anderthalb Minuten", "de", 90),
+    ("Stell einen Timer auf 1,5 Minuten", "de", 90),
+    ("Timer 2 Std", "de", 7200),
+    ("Stell den Timer auf 90 Sekunden", "de", 90),
+    ("Set a timer for 5 minutes", "en", 300),
+    ("set a 5 minute timer", "en", 300),
+    ("Set a timer for twenty five seconds", "en", 25),
+    ("Set a timer for twenty-five minutes", "en", 1500),
+    ("Set a timer for one hour", "en", 3600),
+    ("Timer for half an hour", "en", 1800),
+    ("Set a timer for an hour and a half", "en", 5400),
+    ("Set a 1.5 hour timer", "en", 5400),
+    ("Set a timer for 1 hour 30 minutes", "en", 5400),
+    ("Countdown 90 seconds", "en", 90),
+    ("Set a timer for 2 min, please.", "en", 120),
+    # negatives: the LLM path decides
+    ("Wie lange läuft der Timer noch?", "de", None),
+    ("Stopp den Timer", "de", None),
+    ("Wie viel Zeit hat der Timer noch", "de", None),
+    ("Timer stoppen", "de", None),
+    ("Stell einen Timer auf 5", "de", None),
+    ("Stell einen Timer auf 0 Minuten", "de", None),
+    ("Stell einen Timer auf 25 Stunden", "de", None),
+    ("Stell einen Timer auf -5 Minuten", "de", None),
+    ("Wie wird das Wetter in 5 Minuten?", "de", None),
+    ("Regnet es in 5 Minuten?", "de", None),
+    ("Cancel the timer", "en", None),
+    ("Set a timer for 5 minutes and cancel it", "en", None),
+    ("Set a timer for minus five minutes", "en", None),
+    ("Set a timer for 1-2 minutes", "en", None),
+    ("Set a timer, you choose the length", "en", None),
+    ("", "en", None),
+    # ranges, alternatives, dash variants (hyphen, non-breaking hyphen, en dash, minus sign)
+    ("Timer für zwei bis drei Minuten", "de", None),
+    ("Timer zwischen 5 und 10 Minuten", "de", None),
+    ("Stell einen Timer auf 5‐10 Minuten", "de", None),
+    ("Stell einen Timer auf 5‑" + "10 Minuten", "de", None),
+    ("Set a timer for 5-10 minutes", "en", None),
+    ("Set a timer for 5 – 10 minutes", "en", None),
+    ("Set a timer for 5 to 10 minutes", "en", None),
+    ("Set a timer for 5 or 10 minutes", "en", None),
+    ("Timer −5 Minuten", "de", None),
+    ("Timer ‑5 Minuten", "de", None),
+    ("Stell einen Timer auf zwei Minuten und 5", "de", None),
+    ("Stell einen Timer auf zwei und drei Minuten", "de", None),
+    # thousands separator is not a decimal
+    ("Stell einen Timer auf 1.000 Minuten", "de", None),
+    # questions and "Stell den Wecker"
+    ("Timer auf 5 Minuten?", "de", None),
+    ("Stell den Wecker auf 5 Minuten früher", "de", None),
+    ("Ab 5 Minuten", "de", None),
+    # stop / negation words
+    ("Stell den 5-Minuten-Timer ab", "de", None),
+    ("Timer 5 Minuten aus", "de", None),
+    ("Turn off the 5 minute timer", "en", None),
+    ("Stell den Timer nicht auf 5 Minuten", "de", None),
+    ("Kein Timer, 5 Minuten", "de", None),
+    ("Do not set a timer for 5 minutes", "en", None),
+    ("Set a timer for 5 minutes, don't start yet", "en", None),
+    ("Cancel the 5 minute timer", "en", None),
+    ("Stop the timer 5 minutes", "en", None),
+    # positives around those rules
+    ("Timer fünf Minuten", "de", 300),
+    ("Stell einen Timer auf zwei Minuten", "de", 120),
+    ("Setz einen Timer auf 3 Minuten", "de", 180),
+    ("Mach einen Timer auf 2 Minuten", "de", 120),
+    ("Set a 5-minute timer", "en", 300),
+    ("Start a timer for 5 minutes", "en", 300),
+    ("Begin a 10 second countdown", "en", 10),
+])
+def test_parse_timer_table(text, lang, want):
+    assert dv.parse_timer(text, lang) == want
+
+
+def test_timer_confirmation_wording():
+    de = dv.timer_confirmation
+    assert de(300, "de") == "Timer für 5 Minuten, ab jetzt."
+    assert de(60, "de") == "Timer für 1 Minute, ab jetzt."
+    assert de(3600, "de") == "Timer für 1 Stunde, ab jetzt."
+    assert de(90, "de") == "Timer für 1 Minute und 30 Sekunden, ab jetzt."
+    assert de(5400, "de") == "Timer für 1 Stunde und 30 Minuten, ab jetzt."
+    assert dv.timer_confirmation(300, "en") == "5 minute timer, starting now."
+    assert dv.timer_confirmation(90, "en") == "1 minute 30 second timer, starting now."
+    assert dv.timer_confirmation(3600, "en") == "1 hour timer, starting now."
+
+
+def _no_llm(*_a, **_k):
+    raise AssertionError("LLM must not be called")
+
+
+def test_answer_timer_fast_path_never_calls_llm(monkeypatch):
+    monkeypatch.setattr(dv, "ollama_chat", _no_llm)
+    cfg = dv.llm_config()
+    ans, secs, used = dv.answer_question(cfg, "Stell einen Timer auf 5 Minuten", "de", {},
+                                         dv.Memory(), chat=_no_llm)
+    assert (ans, secs, used) == ("Timer für 5 Minuten, ab jetzt.", 300, ["start_timer"])
+    ans, secs, _used = dv.answer_question(cfg, "Set a timer for 90 seconds", "en", {},
+                                          dv.Memory(), chat=_no_llm)
+    assert (ans, secs) == ("1 minute 30 second timer, starting now.", 90)
+
+
+class _Chunk:
+    def __init__(self, audio):
+        self.audio_float_array = audio
+        self.sample_rate = 16000
+
+
+class _CountingVoice:
+    def __init__(self):
+        self.calls = []
+
+    def synthesize(self, text):
+        self.calls.append(text)
+        return [_Chunk(np.linspace(-0.2, 0.2, 1600, dtype=np.float32))]
+
+
+def test_tts_cache_hit_returns_same_pcm_without_second_synth(tmp_path):
+    voice = _CountingVoice()
+    tts = dv.Tts(str(tmp_path), lambda path: voice, de_engine="piper")
+    a = tts.synthesize("Timer für 5 Minuten, ab jetzt.", "de")
+    b = tts.synthesize("Timer für 5 Minuten, ab jetzt.", "de")
+    assert voice.calls == ["Timer für 5 Minuten, ab jetzt."]
+    assert a[1] == b[1] and np.array_equal(a[0], b[0])
+    assert dv.to_pcm16k(*a) == dv.to_pcm16k(*b)
+
+
+def test_tts_cache_evicts_oldest_past_max(tmp_path):
+    voice = _CountingVoice()
+    tts = dv.Tts(str(tmp_path), lambda path: voice, de_engine="piper")
+    for i in range(dv.TTS_CACHE_MAX + 1):
+        tts.synthesize(f"Satz {i}.", "de")
+    tts.synthesize("Satz 0.", "de")  # evicted: synthesized again
+    assert voice.calls.count("Satz 0.") == 2
+    tts.synthesize(f"Satz {dv.TTS_CACHE_MAX}.", "de")  # newest: still cached
+    assert voice.calls.count(f"Satz {dv.TTS_CACHE_MAX}.") == 1
+
+
+def test_timer_prewarm_fills_cache_with_speech_text(tmp_path):
+    voice = _CountingVoice()
+    tts = dv.Tts(str(tmp_path), lambda path: voice, de_engine="piper")
+    dv.prewarm_timer_tts(tts).join(5)
+    assert len(voice.calls) == 2 * len(dv.PREWARM_TIMER_MINUTES)
+    n = len(voice.calls)
+    tts.synthesize(dv.speech_text(dv.timer_confirmation(300, "de"), "de"), "de")
+    assert len(voice.calls) == n
+
+
+@pytest.mark.parametrize("src,want", [
+    ("Timer für 5 Minuten", "Taimer für 5 Minuten"),
+    ("Dein Timer läuft.", "Dein Taimer läuft."),
+    ("Timers", "Taimers"),
+    ("Timern", "Taimern"),
+    ("TIMER", "Taimer"),
+    ("Timerwert", "Timerwert"),
+])
+def test_speech_text_de_timer_lexicon(src, want):
+    assert dv.speech_text(src, "de") == want
+
+
+def test_speech_text_timer_lexicon_en_unchanged():
+    assert dv.speech_text("Timer set for 5 minutes", "en") == "Timer set for 5 minutes"
+
+
+def test_cancelled_synth_is_not_cached(tmp_path):
+    voice = _CountingVoice()
+    tts = dv.Tts(str(tmp_path), lambda path: voice, de_engine="piper")
+    text = "Timer für 5 Minuten, ab jetzt."
+    cancel = threading.Event()
+    cancel.set()
+    tts.synthesize(text, "de", cancel=cancel)
+    assert tts.cache_bytes == 0 and not tts.is_cached(text, "de")
+    tts.synthesize(text, "de")  # not a cache hit: synthesized again
+    assert voice.calls == [text, text]
+    assert tts.is_cached(text, "de")
+
+
+def test_cache_capped_by_bytes(tmp_path, monkeypatch):
+    monkeypatch.setattr(dv, "TTS_CACHE_MAX_BYTES", 13000)  # two 6400-byte results fit
+    voice = _CountingVoice()
+    tts = dv.Tts(str(tmp_path), lambda path: voice, de_engine="piper")
+    for i in range(3):
+        tts.synthesize(f"Satz {i}.", "de")
+    assert len(tts.cache) == 2 and tts.cache_bytes <= 13000
+    assert not tts.is_cached("Satz 0.", "de") and tts.is_cached("Satz 2.", "de")
+
+
+def test_prewarm_waits_for_busy_voice_without_blocking(tmp_path, monkeypatch):
+    import time
+
+    monkeypatch.setattr(dv, "PREWARM_RETRY_SECS", 0.01)
+    voice = _CountingVoice()
+    tts = dv.Tts(str(tmp_path), lambda path: voice, de_engine="piper")
+    tts.lock.acquire()  # a live answer holds the voice
+    try:
+        thread = dv.prewarm_timer_tts(tts)
+        time.sleep(0.1)
+        assert voice.calls == [] and thread.is_alive()  # waiting, not synthesizing
+    finally:
+        tts.lock.release()
+    thread.join(10)
+    assert not thread.is_alive()
+    assert len(voice.calls) == 2 * len(dv.PREWARM_TIMER_MINUTES)
