@@ -14,11 +14,11 @@ void voice_abort(void);
 // Every 100 ms from the AI page's timer: level, elapsed time, sending, timeouts.
 void voice_poll(void);
 // Wake word (wake.c). Call with display_lock() held. Ready: voice on, PC online, and the panel
-// idle, with a transcript or an error on screen.
+// idle, with a transcript or an error on screen, or an answer shown whose speech has ended.
 bool voice_wake_ready(void);
-void voice_wake_show(void);   // "Listening" while the beep plays
+void voice_wake_show(void);   // "Listening" while the beep plays; replaces a shown answer
 void voice_wake_fail(void);   // the recording could not start
-// True while the panel waits for or shows an answer (reads the state only, no lock).
+// True while the panel waits for an answer (reads the state only, no lock).
 bool voice_wake_blocked(void);
 // True when the current recording was started by the wake word (it goes on off the AI page).
 bool voice_wake_session(void);
