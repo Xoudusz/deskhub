@@ -185,7 +185,7 @@ fn send_spk(out: &impl Sink, pcm: &[u8]) {
 /// The audio of one clip to forward, given `sent` bytes already forwarded: None when it is
 /// empty or odd-sized, else cut to MAX_SPK_PCM and to what is left of MAX_SPK_TOTAL.
 fn clip_pcm(mut pcm: Vec<u8>, sent: usize) -> Option<Vec<u8>> {
-    if pcm.is_empty() || pcm.len() % 2 != 0 {
+    if pcm.is_empty() || !pcm.len().is_multiple_of(2) {
         return None;
     }
     pcm.truncate(MAX_SPK_PCM.min(MAX_SPK_TOTAL.saturating_sub(sent)));
