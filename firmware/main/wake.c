@@ -57,8 +57,9 @@ extern const uint8_t _binary_srmodels_bin_end[];
 #define RAW_CHUNK 320         // frames per mic chunk handed to on_mic (audio.c REC_CHUNK)
 #define FEED_MAX 2048        // largest AFE feed chunk, samples per channel (checked at start)
 // Wake word sensitivity, 0.4 to 0.9999: higher = fewer false wakes, harder to trigger.
-// Not tuned on the board yet; change it here after live tests.
-#define WAKE_THRESHOLD 0.5f
+// 0.5 with the aggressive mode (95) woke about every 30 min with nobody talking (board test
+// 2026-12-03). 0.6 with the normal mode (90) is not tested on the board yet.
+#define WAKE_THRESHOLD 0.6f
 #define VAD_NOISE_MS 1200     // silence after speech that ends a recording (AFE vad_min_noise_ms)
 #define NO_SPEECH_MS 5000     // a recording with no speech at all is dropped
 #define REC_SPEECH_DELAY_MS 200 // VAD speech in the first ms of a recording is ignored (the beep's tail)
@@ -215,14 +216,18 @@ static srmodel_list_t *install_models(void)
 static bool afe_start(srmodel_list_t *models)
 {
     // Tried in order; the first that creates the AFE is used. The wake word is checked on both
-    // beamformer outputs when the chip allows it (2CH_95), else on one (95).
+    // beamformer outputs when the chip allows it (2CH_90), else on one (90), LOW_COST 95 last (the
+    // "AFE ready" log line names the attempt used). Normal mode (90):
+    // the aggressive one (95) gave false wakes in silence. The esp-sr header marks the 90 modes
+    // "just for wakenet10" (this is wn9), so the last attempt keeps 95 in case wn9 rejects 90.
     static const struct {
         afe_mode_t mode;
         det_mode_t det;
         const char *name;
     } attempts[] = {
-        {AFE_MODE_HIGH_PERF, DET_MODE_2CH_95, "high perf, wake 2ch 95"},
-        {AFE_MODE_HIGH_PERF, DET_MODE_95, "high perf, wake 95"},
+        {AFE_MODE_HIGH_PERF, DET_MODE_2CH_90, "high perf, wake 2ch 90"},
+        {AFE_MODE_HIGH_PERF, DET_MODE_90, "high perf, wake 90"},
+        {AFE_MODE_LOW_COST, DET_MODE_90, "low cost, wake 90"},
         {AFE_MODE_LOW_COST, DET_MODE_95, "low cost, wake 95"},
     };
     const char *used = NULL;
