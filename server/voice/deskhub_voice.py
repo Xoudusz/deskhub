@@ -322,6 +322,28 @@ def prune_loop(dirpath, interval=3600) -> None:
     threading.Thread(target=run, daemon=True, name="debug-prune").start()
 
 
+# Wake word spellings Whisper produces for "Computer" (German and English speech).
+WAKE_WORDS = ("computer", "komputer", "kompjuter", "computa", "compjuter")
+_WAKE_QUOTES = "\"'„“”‚‘’«»"
+# A hyphen or apostrophe right after the word means another word ("Computer-Spiel", "Computer's").
+_WAKE_RE = re.compile(
+    r"[\s.,!?…:;–—‐‑\-" + _WAKE_QUOTES + r"]*"
+    r"(?:" + "|".join(WAKE_WORDS) + r")(?![\w'’\-‐‑])"
+    r"[\s.,!?…:;–—‐‑" + _WAKE_QUOTES + r"]*",
+    re.IGNORECASE)
+
+
+def strip_wake_word(text: str) -> str:
+    """Remove leading wake words ("Computer, Computer, wie spaet ist es?") with the
+    punctuation and spaces around them. Only at the start: "Mein Computer" is unchanged."""
+    s = text
+    while True:
+        m = _WAKE_RE.match(s)
+        if not m:
+            return s.strip()
+        s = s[m.end():]
+
+
 def save_debug(dirpath, pcm: bytes, text, lang, info, total_ms=None) -> None:
     """Write <ts>-<hex>.wav + .json (mode 0600), then prune files older than 24 h."""
     os.makedirs(dirpath, mode=0o700, exist_ok=True)
@@ -2382,7 +2404,8 @@ def make_server(bind, token, model, detector=None, langs=None, debug_dir=None,
                 if info is not None:
                     info["backend"] = backend
                 total_ms = int((time.monotonic() - ts) * 1000)
-                self._send(200, {"text": text, "language": lang})
+                # The wake word is not part of the question; the debug save keeps the raw text.
+                self._send(200, {"text": strip_wake_word(text), "language": lang})
                 if debug_dir:
                     try:
                         save_debug(debug_dir, data, text, lang, info, total_ms)

@@ -72,6 +72,11 @@ void voice_toggle(void)
 bool voice_wake_ready(void)
 {
     if (!g_voice_enabled || !g_pc_online) return false;
+    // A shown answer is ready too: the wake session's set_state(VOICE_LISTENING) replaces its
+    // text, answer, timer and speech state. A spoken answer still playing is not ready: the
+    // wake word is paused while audio plays (wake.c), so this only catches a detection that
+    // raced the pause; the beep would wait for the speech and the panel would time out.
+    if (g_voice.state == VOICE_ANSWER) return !audio_output_busy();
     return g_voice.state == VOICE_IDLE || g_voice.state == VOICE_DONE || g_voice.state == VOICE_ERROR;
 }
 
@@ -94,11 +99,12 @@ void voice_wake_fail(void)
     set_state(VOICE_ERROR, "Microphone unavailable");
 }
 
-// Reads the state only (no lock): the wake word stays quiet while an answer is due or shown.
+// Reads the state only (no lock): the wake word stays quiet while an answer is due. A shown
+// answer does not block it; its speech does (audio_output_busy in wake.c).
 bool voice_wake_blocked(void)
 {
     const hub_voice_state_t st = g_voice.state;
-    return st == VOICE_WORKING || st == VOICE_THINKING || st == VOICE_ANSWER;
+    return st == VOICE_WORKING || st == VOICE_THINKING;
 }
 
 void voice_abort(void)

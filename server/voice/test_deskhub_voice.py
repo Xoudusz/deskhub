@@ -2355,3 +2355,70 @@ def test_boardlog_default_dir(monkeypatch, tmp_path):
     assert dv.default_boardlog_dir() == str(tmp_path / "boardlog")
     monkeypatch.delenv("DESKHUB_VOICE_STATE_DIR")
     assert dv.default_boardlog_dir() == "/var/lib/deskhub-voice/boardlog"
+
+
+@pytest.mark.parametrize("text, want", [
+    ("Computer, wie spät ist es?", "wie spät ist es?"),
+    ("Computer, Computer, Computer.", ""),
+    ("Computer", ""),
+    ("  Computer!  ", ""),
+    ("Computer, Computer, wetter?", "wetter?"),
+    ("Komputer, öffne den Timer", "öffne den Timer"),
+    ("Kompjuter. Wie spät?", "Wie spät?"),
+    ("Computa, Computa spiel Musik", "spiel Musik"),
+    ("Compjuter … wie viel Uhr?", "wie viel Uhr?"),
+    ("Komputer: wie spät?", "wie spät?"),
+    ("Computer — wie spät?", "wie spät?"),
+    ("Computer-Spiel starten", "Computer-Spiel starten"),
+    ("Computer's Zeit", "Computer's Zeit"),
+    ("\"Computer\", wie spät ist es?", "wie spät ist es?"),
+    ("COMPUTER, what time is it?", "what time is it?"),
+    ("Mein Computer ist langsam", "Mein Computer ist langsam"),
+    ("wie spät ist es? Computer", "wie spät ist es? Computer"),
+    ("Computerwissenschaft ist toll", "Computerwissenschaft ist toll"),
+    ("Hallo", "Hallo"),
+    ("", ""),
+])
+def test_strip_wake_word(text, want):
+    assert dv.strip_wake_word(text) == want
+
+
+class WakeModel:
+    def __init__(self, text):
+        self.text = text
+
+    def transcribe(self, audio, **kw):
+        return iter([Seg(self.text)]), None
+
+
+@pytest.mark.parametrize("spoken, want", [
+    ("Computer, Computer, Computer.", ""),
+    ("Computer, wie spät ist es?", "wie spät ist es?"),
+    ("Mein Computer ist langsam", "Mein Computer ist langsam"),
+])
+def test_transcribe_strips_wake_word(monkeypatch, spoken, want):
+    monkeypatch.delenv("DESKHUB_VOICE_LANGS", raising=False)
+    srv = dv.make_server(("127.0.0.1", 0), TOKEN, WakeModel(spoken), None, ["en"])
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        code, body = post(srv, body=b"\x10\x00" * 32000)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    assert code == 200
+    assert body == {"text": want, "language": "en"}
+
+
+def test_transcribe_debug_keeps_raw_text(monkeypatch, tmp_path):
+    monkeypatch.delenv("DESKHUB_VOICE_LANGS", raising=False)
+    srv = dv.make_server(("127.0.0.1", 0), TOKEN, WakeModel("Computer, wie spät ist es?"),
+                         None, ["en"], str(tmp_path))
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        code, body = post(srv, body=b"\x10\x00" * 32000)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    assert code == 200 and body["text"] == "wie spät ist es?"
+    saved = [p for p in tmp_path.iterdir() if p.suffix == ".json"]
+    assert saved and "Computer, wie spät ist es?" in saved[0].read_text(encoding="utf-8")

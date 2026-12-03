@@ -412,7 +412,7 @@ static void end_recording(const char *why, bool drop)
 }
 
 // Holds the wake word back while the board plays a sound or a spoken answer, a recording runs,
-// or the voice panel waits for or shows an answer. When it clears, the AFE is reset and listens again.
+// or the voice panel waits for an answer. When it clears, the AFE is reset and listens again.
 static void wake_pause_check(void)
 {
     const bool busy = audio_output_busy() || audio_rec_active() || voice_wake_blocked();
