@@ -236,6 +236,8 @@ mod tests {
             creds: creds.map(str::to_string),
             location: None::<Location>,
             wake: false,
+            wake_known: false,
+            wake_reason: None,
         }
     }
 

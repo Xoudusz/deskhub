@@ -74,6 +74,10 @@ export type Status = {
   location?: Location | null;
   /** The board sent a wake message on this connection (firmware 0.20.0+). */
   wake?: boolean;
+  /** The board sent any wake message on this connection (false: firmware older than 0.20.0). */
+  wake_known?: boolean;
+  /** Why the board can't do the wake word now (wake message with available false). */
+  wake_reason?: string | null;
 };
 
 /** Firmware card: newest GitHub release and whether this board can and should take it. */
@@ -282,7 +286,7 @@ setTimeout(() => {
   if (TAURI) return;
   mockStatus = {
     state: "connected", host: mock.board.host, detail: "Connected", firmware: "0.1.0 (mock)",
-    since: Math.floor(Date.now() / 1000), variant: "p4rev1", creds: "nvs", wake: true,
+    since: Math.floor(Date.now() / 1000), variant: "p4rev1", creds: "nvs", wake: true, wake_known: true, wake_reason: null,
     location: { enabled: false, city: "Vienna", lat: "48.2082", lon: "16.3738", tz: "CET-1CEST,M3.5.0,M10.5.0/3", fahrenheit: false, h24: true },
   };
   subs.status.forEach(cb => cb(mockStatus));
@@ -294,6 +298,13 @@ let mockGithubSignedIn = false;
 let mockRemoteToken = false;
 
 const mockNow = Date.now() / 1000;
+const mockBoardLog: string[] = [
+  "I (1204) wifi: connected, rssi -58",
+  "I (1310) hub: hello_ok sent, firmware 0.20.0",
+  "W (2411) wake: mic init retry 1",
+  "I (2615) wake: wake word on",
+];
+
 const mockAlertLog: AlertLogEntry[] = [
   { t: mockNow - 40, kind: "shown", source: "PC", project: "garden-app", state: "idle", cause: "Stop", text: "Claude is waiting for you - Finished. Waiting for your reply" },
   { t: mockNow - 70, kind: "event", source: "PC", project: "garden-app", state: "idle", cause: "Stop", text: "" },
@@ -446,6 +457,10 @@ export const api = {
   alertLog: (limit: number): Promise<AlertLogEntry[]> =>
     TAURI ? invoke<AlertLogEntry[]>("alert_log", { limit }) : Promise.resolve(mockAlertLog.slice(0, limit)),
   alertLogOpen: (): Promise<void> => TAURI ? invoke<void>("alert_log_open") : Promise.resolve(),
+  /** The newest board log lines (at most 500), oldest first. */
+  boardLogTail: (limit: number): Promise<string[]> =>
+    TAURI ? invoke<string[]>("board_log_tail", { limit }) : Promise.resolve(mockBoardLog.slice(-limit)),
+  boardLogOpen: (): Promise<void> => TAURI ? invoke<void>("board_log_open_dir") : Promise.resolve(),
   remoteStatus: (): Promise<RemoteStatus> =>
     TAURI ? invoke<RemoteStatus>("remote_status")
       : Promise.resolve({ configured: mock.ai.remote_url !== "", token_saved: mockRemoteToken, ok: mock.ai.remote_url !== "" && mockRemoteToken, error: mockRemoteToken ? "" : "no token saved for the server", host: "vibecode", sessions: 1 }),

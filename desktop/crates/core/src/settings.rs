@@ -726,6 +726,12 @@ pub struct Status {
     /// The board sent a wake message on this connection (firmware with the wake word).
     #[serde(default)]
     pub wake: bool,
+    /// The board sent any wake message on this connection (false: firmware older than 0.20.0).
+    #[serde(default)]
+    pub wake_known: bool,
+    /// Why the wake word is not available on the board (wake message with available false).
+    #[serde(default)]
+    pub wake_reason: Option<String>,
 }
 
 impl Status {
@@ -740,6 +746,8 @@ impl Status {
             creds: None,
             location: None,
             wake: false,
+            wake_known: false,
+            wake_reason: None,
         }
     }
 }

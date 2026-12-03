@@ -1,4 +1,5 @@
 import json
+import re
 import threading
 import urllib.error
 import urllib.request
@@ -2250,3 +2251,107 @@ def test_cutter_cuts_only_after_three_words_and_not_at_text_end():
     c2 = dv._Cutter()
     assert c2.feed("Ein Satz ohne Ende") == []
     assert c2.flush() == ["Ein Satz ohne Ende"]
+
+
+# --- /v1/boardlog ---
+
+def post_boardlog(srv, body=b"", token=TOKEN):
+    url = f"http://127.0.0.1:{srv.server_address[1]}/v1/boardlog"
+    h = {"Content-Type": "application/json"}
+    if token:
+        h["Authorization"] = "Bearer " + token
+    req = urllib.request.Request(url, data=body, headers=h, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=5) as r:
+            return r.status, r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read()
+
+
+@pytest.fixture
+def boardlog_srv(tmp_path):
+    srv = dv.make_server(("127.0.0.1", 0), TOKEN, FakeModel(), FakeDetector(), ["de", "en"],
+                         boardlog_dir=str(tmp_path / "boardlog"))
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    yield srv
+    srv.shutdown()
+    srv.server_close()
+
+
+def test_boardlog_401_writes_nothing(boardlog_srv, tmp_path):
+    body = json.dumps({"lines": ["secret"], "from": 0}).encode()
+    code, _ = post_boardlog(boardlog_srv, body, token="nope")
+    assert code == 401
+    assert not (tmp_path / "boardlog").exists()
+
+
+def test_boardlog_append_stamps_and_cleans(boardlog_srv, tmp_path, capsys):
+    body = json.dumps({"lines": ["boot ok", "x\ty\x07z"], "from": 0}).encode()
+    code, raw = post_boardlog(boardlog_srv, body)
+    assert code == 204 and raw == b""
+    code, _ = post_boardlog(boardlog_srv, json.dumps({"lines": ["next"], "from": 2}).encode())
+    assert code == 204
+    lines = (tmp_path / "boardlog" / "board.log").read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 3
+    assert all(re.match(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ ", l) for l in lines)
+    assert [l.split(" ", 1)[1] for l in lines] == ["boot ok", "x y z", "next"]
+    # Line content never reaches the journal (stderr): only the request line and sizes.
+    err = capsys.readouterr().err
+    assert "boot ok" not in err and "next" not in err
+    assert "POST /v1/boardlog 204" in err
+
+
+def test_boardlog_bad_bodies_are_400(boardlog_srv):
+    for body in (
+        b"not json",
+        b"[]",
+        json.dumps({"lines": "text", "from": 0}).encode(),
+        json.dumps({"lines": [1], "from": 0}).encode(),
+        json.dumps({"lines": []}).encode(),
+        json.dumps({"lines": [], "from": -1}).encode(),
+        json.dumps({"lines": [], "from": True}).encode(),
+    ):
+        code, raw = post_boardlog(boardlog_srv, body)
+        assert code == 400, body
+        assert json.loads(raw)["error"]
+
+
+def test_boardlog_lone_surrogate_is_replaced(boardlog_srv, tmp_path):
+    # json.dumps escapes the lone surrogate; json.loads gives it back as one character.
+    body = json.dumps({"lines": ["a\ud800b"], "from": 0}).encode()
+    code, _ = post_boardlog(boardlog_srv, body)
+    assert code == 204
+    line = (tmp_path / "boardlog" / "board.log").read_text(encoding="utf-8").splitlines()[0]
+    assert line.endswith(" a?b")
+
+
+def test_boardlog_encode_error_is_400(boardlog_srv, monkeypatch):
+    def broken(*a, **kw):
+        raise ValueError("bad text")
+
+    monkeypatch.setattr(dv, "append_boardlog", broken)
+    code, raw = post_boardlog(boardlog_srv, json.dumps({"lines": ["x"], "from": 0}).encode())
+    assert code == 400 and json.loads(raw) == {"error": "bad text"}
+
+
+def test_boardlog_body_cap(boardlog_srv):
+    code, raw = post_boardlog(boardlog_srv, b" " * (dv.BOARDLOG_MAX_BODY + 1))
+    assert code == 413 and json.loads(raw) == {"error": "too large"}
+
+
+def test_boardlog_rotates_and_cuts_long_lines(tmp_path):
+    d = str(tmp_path)
+    for _ in range(3):
+        dv.append_boardlog(d, ["x" * 80], max_bytes=250)
+    assert len((tmp_path / "board.log.1").read_text().splitlines()) == 2
+    assert len((tmp_path / "board.log").read_text().splitlines()) == 1
+    dv.append_boardlog(d, ["y" * 2000], max_bytes=10_000)
+    last = (tmp_path / "board.log").read_text().splitlines()[-1]
+    assert len(last.split(" ", 1)[1]) == dv.BOARDLOG_LINE_MAX
+
+
+def test_boardlog_default_dir(monkeypatch, tmp_path):
+    monkeypatch.setenv("DESKHUB_VOICE_STATE_DIR", str(tmp_path))
+    assert dv.default_boardlog_dir() == str(tmp_path / "boardlog")
+    monkeypatch.delenv("DESKHUB_VOICE_STATE_DIR")
+    assert dv.default_boardlog_dir() == "/var/lib/deskhub-voice/boardlog"

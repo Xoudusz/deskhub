@@ -15,9 +15,12 @@
 #include "esp_system.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "hub_dispatch.h"
 #include "hub_model.h"
 #include "hubcfg.h"
+#include "logbuf.h"
 #include "wake.h"
 #include "net.h"
 #include "ota.h"
@@ -30,10 +33,17 @@ static const char *TAG = "server";
 #define MAX_FRAME (520 * 1024)   // "SPK1": up to 15 s of 16 kHz speech (480 KB)
 #define ONLINE_TIMEOUT_MS 5000
 #define PREAUTH_MAX 256
+#define LOG_CHUNK 8192            // board log text per {"type":"log"} message
+#define LOG_HTTP_MAX (32 * 1024)  // board log text per GET /log
+#define LOG_EVERY_MS 2000         // new log lines are pushed this often
+#define LOG_PACE_MS 200           // between messages of one backlog
+#define LOG_MAX_LINES 64         // lines per message
+#define LOG_JSON_BUDGET 12000     // printed JSON per message, about (estimate: escaping at 2x)
 
 static httpd_handle_t s_server;
 static volatile int s_client = -1;
 static volatile uint32_t s_last_rx_ms; // 32-bit so cross-core reads are atomic
+static volatile bool s_log_reset;      // a companion said hello: push the log again from seq 0
 
 static uint32_t now_ms(void)
 {
@@ -99,6 +109,7 @@ static void on_text(int fd, char *text)
             ESP_LOGI(TAG, "companion connected (fd %d)", fd);
             send_hello_ok();
             wake_announce();   // the companion shows the wake word switch from this
+            s_log_reset = true;   // the log task sends the backlog after these two (same queue)
         } else {
             ESP_LOGW(TAG, "wrong token from fd %d", fd);
             httpd_sess_trigger_close(s_server, fd);
@@ -266,6 +277,30 @@ static esp_err_t perf_handler(httpd_req_t *req)
     return httpd_resp_sendstr(req, buf);
 }
 
+// Board log lines from ?since= on (logbuf.c), as text. X-Next-Seq: ask with since= this next time.
+static esp_err_t log_handler(httpd_req_t *req)
+{
+    char query[128], v[16];
+    if (!token_ok(req, query, sizeof(query))) return ESP_OK;
+    uint32_t since = 0;
+    if (httpd_query_key_value(query, "since", v, sizeof(v)) == ESP_OK) since = (uint32_t)strtoul(v, NULL, 10);
+    char *buf = heap_caps_malloc(LOG_HTTP_MAX, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!buf) buf = heap_caps_malloc(LOG_HTTP_MAX, MALLOC_CAP_8BIT);
+    if (!buf) return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "no memory");
+    uint32_t next = since, first = 0;
+    size_t n = logbuf_read(since, buf, LOG_HTTP_MAX, &next, &first);
+    char next_hdr[16];
+    snprintf(next_hdr, sizeof(next_hdr), "%lu", (unsigned long)next);
+    httpd_resp_set_type(req, "text/plain");
+    httpd_resp_set_hdr(req, "X-Next-Seq", next_hdr);
+    char boot_hdr[16];
+    snprintf(boot_hdr, sizeof(boot_hdr), "%lu", (unsigned long)logbuf_boot_id());
+    httpd_resp_set_hdr(req, "X-Boot", boot_hdr);
+    esp_err_t err = httpd_resp_send(req, buf, n);
+    free(buf);
+    return err;
+}
+
 static void on_close(httpd_handle_t hd, int fd)
 {
     if (fd == s_client) {
@@ -339,6 +374,99 @@ bool hub_server_pc_online(void)
     return s_client >= 0 && (uint32_t)(now_ms() - s_last_rx_ms) < ONLINE_TIMEOUT_MS;
 }
 
+// One {"type":"log"} message with the next lines from the cursor: at most LOG_MAX_LINES lines and
+// about LOG_JSON_BUDGET bytes of JSON (each line counted at twice its length, the worst case of
+// escaping). The message says which boot it is from. Returns true when more lines are waiting.
+static bool log_push_one(char *buf, uint32_t *cursor, uint32_t *drops_sent)
+{
+    uint32_t next = *cursor, first = 0;
+    const size_t n = logbuf_read(*cursor, buf, LOG_CHUNK, &next, &first);
+    if (n == 0) {
+        *cursor = next;
+        return false;
+    }
+    cJSON *m = cJSON_CreateObject();
+    cJSON *lines = cJSON_CreateArray();
+    if (!m || !lines) {
+        cJSON_Delete(m);
+        cJSON_Delete(lines);
+        return false;   // out of memory: the same lines go out after the next pause
+    }
+    uint32_t k = 0;
+    size_t est = 0;
+    char *p = buf;
+    while (k < LOG_MAX_LINES) {
+        char *nl = strchr(p, '\n');
+        if (!nl) break;
+        *nl = 0;
+        const size_t len = (size_t)(nl - p);
+        if (est + 2 * len + 4 > LOG_JSON_BUDGET) break;
+        cJSON *s = cJSON_CreateString(p);
+        if (!s) break;
+        cJSON_AddItemToArray(lines, s);
+        est += 2 * len + 4;
+        k++;
+        p = nl + 1;
+    }
+    if (k == 0) {
+        cJSON_Delete(m);
+        cJSON_Delete(lines);
+        return false;
+    }
+    const uint32_t lost = logbuf_dropped();
+    cJSON_AddStringToObject(m, "type", "log");
+    cJSON_AddNumberToObject(m, "boot", logbuf_boot_id());
+    cJSON_AddNumberToObject(m, "from", first);
+    cJSON_AddNumberToObject(m, "next", first + k);   // lines after the ones sent go in the next message
+    cJSON_AddNumberToObject(m, "dropped", (first > *cursor ? first - *cursor : 0) + (lost - *drops_sent));
+    cJSON_AddItemToObject(m, "lines", lines);        // m owns lines from here on
+    char *text = cJSON_PrintUnformatted(m);
+    cJSON_Delete(m);
+    if (!text) return false;   // nothing sent, cursor unchanged
+    hub_server_send(text);
+    cJSON_free(text);
+    *cursor = first + k;
+    *drops_sent = lost;
+    return *cursor < logbuf_last_seq();
+}
+
+// Pushes the board log to the companion: the whole backlog after each hello, then new lines every
+// 2 s. Runs in its own task (it may block); the log hook never sends.
+static void log_push_task(void *arg)
+{
+    (void)arg;
+    char *buf = heap_caps_malloc(LOG_CHUNK, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!buf) buf = heap_caps_malloc(LOG_CHUNK, MALLOC_CAP_8BIT);
+    if (!buf) {
+        ESP_LOGW(TAG, "board log push off: no memory");
+        vTaskDelete(NULL);
+        return;
+    }
+    uint32_t cursor = 0, last_ms = 0, drops_sent = 0;
+    bool more = false;
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(LOG_PACE_MS));
+        if (s_log_reset) {
+            s_log_reset = false;
+            cursor = 0;
+            drops_sent = 0;
+            more = true;   // backlog goes out now
+        }
+        if (s_client < 0) {
+            more = false;
+            continue;
+        }
+        const uint32_t now = now_ms();
+        if (!more && (uint32_t)(now - last_ms) < LOG_EVERY_MS) continue;
+        last_ms = now;
+        if (cursor >= logbuf_last_seq()) {
+            more = false;
+            continue;
+        }
+        more = log_push_one(buf, &cursor, &drops_sent);
+    }
+}
+
 void hub_server_start(void)
 {
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
@@ -364,7 +492,12 @@ void hub_server_start(void)
     httpd_register_uri_handler(s_server, &tap);
     static const httpd_uri_t perf = {.uri = "/perf", .method = HTTP_GET, .handler = perf_handler};
     httpd_register_uri_handler(s_server, &perf);
+    static const httpd_uri_t logs = {.uri = "/log", .method = HTTP_GET, .handler = log_handler};
+    httpd_register_uri_handler(s_server, &logs);
     ota_register(s_server);
     pair_register(s_server);
+    if (xTaskCreate(log_push_task, "logpush", 4096, NULL, 2, NULL) != pdPASS) {
+        ESP_LOGW(TAG, "board log push off: no task");
+    }
     ESP_LOGI(TAG, "listening on :80");
 }
