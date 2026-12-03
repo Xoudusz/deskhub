@@ -140,7 +140,9 @@ pub fn update_install(app: AppHandle) -> Result<(), String> {
         return Err("no update downloaded".into());
     };
     set(&app, |s| s.installing = true);
+    write_show_marker(&app);
     if let Err(e) = update.install(&bytes) {
+        remove_show_marker(&app);
         let msg = e.to_string();
         set(&app, |s| {
             s.installing = false;
@@ -150,4 +152,93 @@ pub fn update_install(app: AppHandle) -> Result<(), String> {
         return Err(msg);
     }
     app.restart();
+}
+
+/// Marker the relaunched app reads to show its window even under `--hidden` (autostart).
+const SHOW_MARKER: &str = "show-after-update";
+/// A marker older than this came from an install that never relaunched the app.
+const MARKER_MAX_AGE: u64 = 10 * 60;
+/// Tolerated clock step backwards; anything further in the future is garbage.
+const MARKER_MAX_SKEW: u64 = 60;
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn marker_path(app: &AppHandle) -> Option<std::path::PathBuf> {
+    app.path()
+        .app_data_dir()
+        .ok()
+        .map(|dir| dir.join(SHOW_MARKER))
+}
+
+/// Best effort: a failed write only loses the window-after-update nicety, never the install.
+fn write_show_marker(app: &AppHandle) {
+    let Some(path) = marker_path(app) else {
+        log::warn!("update marker: no app data dir");
+        return;
+    };
+    let result = path
+        .parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|()| std::fs::write(&path, now_secs().to_string()));
+    if let Err(e) = result {
+        log::warn!("could not write update marker: {e}");
+    }
+}
+
+fn remove_show_marker(app: &AppHandle) {
+    if let Some(path) = marker_path(app) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Reads and always deletes the marker; true only if it was written by a recent update install.
+pub fn take_show_marker(app: &AppHandle) -> bool {
+    let Some(path) = marker_path(app) else {
+        return false;
+    };
+    let content = std::fs::read_to_string(&path).ok();
+    let _ = std::fs::remove_file(&path);
+    content.is_some_and(|c| marker_fresh(&c, now_secs()))
+}
+
+/// `content` holds unix seconds written by the install; fresh if at most 10 min old.
+fn marker_fresh(content: &str, now: u64) -> bool {
+    let Ok(written) = content.trim().parse::<u64>() else {
+        return false;
+    };
+    now.saturating_sub(written) <= MARKER_MAX_AGE && written.saturating_sub(now) <= MARKER_MAX_SKEW
+}
+
+#[cfg(test)]
+mod tests {
+    use super::marker_fresh;
+
+    #[test]
+    fn marker_fresh_accepts_recent() {
+        assert!(marker_fresh("1000", 1000));
+        assert!(marker_fresh("1000\n", 1600));
+    }
+
+    #[test]
+    fn marker_fresh_rejects_stale() {
+        assert!(!marker_fresh("1000", 1601));
+    }
+
+    #[test]
+    fn marker_fresh_rejects_future() {
+        assert!(marker_fresh("1060", 1000));
+        assert!(!marker_fresh("1061", 1000));
+    }
+
+    #[test]
+    fn marker_fresh_rejects_garbage() {
+        assert!(!marker_fresh("", 1000));
+        assert!(!marker_fresh("soon", 1000));
+        assert!(!marker_fresh("-5", 1000));
+    }
 }

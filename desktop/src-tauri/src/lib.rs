@@ -666,7 +666,13 @@ pub fn run() {
             }
             tray.build(app)?;
 
-            if !std::env::args().any(|a| a == "--hidden") {
+            // Autostart passes --hidden; an update relaunch must still show the window.
+            let hidden = std::env::args().any(|a| a == "--hidden");
+            let after_update = updates::take_show_marker(&handle);
+            if hidden && after_update {
+                log::info!("showing window after update despite --hidden");
+            }
+            if !hidden || after_update {
                 show_main(&handle);
             }
             Ok(())
