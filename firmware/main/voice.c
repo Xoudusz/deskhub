@@ -21,12 +21,16 @@
 
 static const char *TAG = "voice";
 
+static bool s_wake_session;   // the recording in progress was started by the wake word
+
 #define ANSWER_WAIT_MS 30000   // the app's transcript
 #define THINK_WAIT_MS  60000   // the app's answer, after the transcript
 #define SHOW_MS        30000   // a transcript, answer (after its speech) or error stays this long
 
 static void set_state(hub_voice_state_t st, const char *text)
 {
+    // A wake-word session ends back at idle or an error.
+    if (st == VOICE_IDLE || st == VOICE_ERROR) s_wake_session = false;
     g_voice.state = st;
     g_voice.since_ms = lv_tick_get();
     g_voice.level = 0;
@@ -57,7 +61,44 @@ void voice_toggle(void)
         set_state(VOICE_ERROR, "Microphone unavailable");
         return;
     }
+    s_wake_session = false;
     set_state(VOICE_LISTENING, NULL);
+}
+
+// Wake word (wake.c). The panel shows "Listening" while the beep plays; the recording starts
+// after it, so the panel waits this long for it before it reports a missing microphone.
+#define WAKE_START_MS 1000
+
+bool voice_wake_ready(void)
+{
+    if (!g_voice_enabled || !g_pc_online) return false;
+    return g_voice.state == VOICE_IDLE || g_voice.state == VOICE_DONE || g_voice.state == VOICE_ERROR;
+}
+
+void voice_wake_show(void)
+{
+    s_wake_session = true;
+    set_state(VOICE_LISTENING, NULL);
+}
+
+// True through the wake session's listening, transcribing, thinking and answer. The idle and
+// error states end it (set_state, and the getter for states set without set_state).
+bool voice_wake_session(void)
+{
+    const hub_voice_state_t st = g_voice.state;
+    return s_wake_session && st != VOICE_IDLE && st != VOICE_ERROR;
+}
+
+void voice_wake_fail(void)
+{
+    set_state(VOICE_ERROR, "Microphone unavailable");
+}
+
+// Reads the state only (no lock): the wake word stays quiet while an answer is due or shown.
+bool voice_wake_blocked(void)
+{
+    const hub_voice_state_t st = g_voice.state;
+    return st == VOICE_WORKING || st == VOICE_THINKING || st == VOICE_ANSWER;
 }
 
 void voice_abort(void)
@@ -178,7 +219,7 @@ void voice_poll(void)
             g_voice.elapsed_ms = age > HUB_VOICE_MAX_MS ? HUB_VOICE_MAX_MS : (int)age;
         } else if (audio_rec_finished()) {
             send_recording();
-        } else {
+        } else if (age >= WAKE_START_MS) {
             set_state(VOICE_ERROR, "Microphone unavailable");   // the recorder gave up
         }
         break;

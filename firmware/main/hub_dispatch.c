@@ -16,6 +16,7 @@
 #include "hub_model.h"
 #include "hubcfg.h"
 #include "ui.h"
+#include "wake.h"
 
 static const char *TAG = "dispatch";
 
@@ -665,6 +666,10 @@ void hub_dispatch_json(const cJSON *m, const char *type)
     else if (strcmp(type, "events") == 0) on_events(m);
     else if (strcmp(type, "tiles") == 0) on_tiles(m);
     else if (strcmp(type, "ai") == 0 || strcmp(type, "claude") == 0) on_claude(m);
+    else if (strcmp(type, "wake") == 0) {   // wake.c: saves it and replies; anything but a bool is ignored
+        const cJSON *on = cJSON_GetObjectItemCaseSensitive(m, "on");
+        if (cJSON_IsBool(on)) wake_set_enabled(cJSON_IsTrue(on));
+    }
     else if (strcmp(type, "printer") == 0) on_printer(m);
     else if (strcmp(type, "layout") == 0) on_layout(m);
     else if (strcmp(type, "pc_power") == 0) on_pc_power(m);

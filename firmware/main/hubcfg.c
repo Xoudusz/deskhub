@@ -67,6 +67,7 @@ static void seed(hub_cfg_t *c)
     c->fahrenheit = SEED_FAHRENHEIT;
     c->h24 = SEED_24H;
     c->screen_off_min = CONFIG_HUB_SCREEN_OFF_MIN;
+    c->wake_on = true;
 }
 
 static esp_err_t save_all(nvs_handle_t h, hub_cfg_t *c)
@@ -91,6 +92,18 @@ static void read_all(nvs_handle_t h, hub_cfg_t *c)
     if (nvs_get_u8(h, "h_f", &u8) == ESP_OK) c->fahrenheit = u8 != 0;
     if (nvs_get_u8(h, "h_24", &u8) == ESP_OK) c->h24 = u8 != 0;
     if (nvs_get_u16(h, "h_off", &u16) == ESP_OK && u16 <= 240) c->screen_off_min = u16;
+    if (nvs_get_u8(h, "h_wake", &u8) == ESP_OK) c->wake_on = u8 != 0;
+}
+
+// The wake word switch. Saved on its own key, so a seed change never resets it.
+void hubcfg_set_wake(bool on)
+{
+    if (s_cfg.wake_on == on) return;   // unchanged: no NVS write
+    s_cfg.wake_on = on;
+    nvs_handle_t h;
+    if (nvs_open("hub", NVS_READWRITE, &h) != ESP_OK) return;
+    if (nvs_set_u8(h, "h_wake", on) == ESP_OK) nvs_commit(h);
+    nvs_close(h);
 }
 
 static bool nvs_has(nvs_handle_t h, const char *key)
@@ -117,6 +130,18 @@ static void make_token(char *out, size_t n)
     memset(rnd, 0, sizeof(rnd));
 }
 
+// The seed's checksum over the same bytes as before wake_on was added: the fields up to it, and
+// the padding after the last bool as zeros (seed() zeroes the struct). So a new firmware sees the
+// same checksum and keeps the city and location the app set in NVS.
+static uint32_t seed_crc(const hub_cfg_t *c)
+{
+    const size_t n = offsetof(hub_cfg_t, wake_on);
+    const size_t old_size = (n + 3) & ~(size_t)3;   // the struct's size before wake_on (int alignment 4)
+    static const uint8_t zero[4] = {0, 0, 0, 0};
+    const uint32_t crc = esp_rom_crc32_le(0, (const uint8_t *)c, n);
+    return esp_rom_crc32_le(crc, zero, old_size - n);
+}
+
 void hubcfg_load(void)
 {
     seed(&s_cfg);
@@ -140,7 +165,7 @@ void hubcfg_load(void)
             if (nvs_set_u32(h, "seed_wcrc", wcrc) == ESP_OK && nvs_commit(h) == ESP_OK) wifi_fresh = true;
         }
         // A local build: copy its settings in on first boot and whenever they change.
-        const uint32_t crc = esp_rom_crc32_le(0, (const uint8_t *)&s_cfg, sizeof(s_cfg));
+        const uint32_t crc = seed_crc(&s_cfg);
         uint32_t old = 0;
         if (nvs_get_u32(h, "seed_crc", &old) != ESP_OK || old != crc) {
             esp_err_t err = save_all(h, &s_cfg);

@@ -59,6 +59,23 @@ int audio_rec_level(void);       // 0-100, loudness of the last few ms
 // NULL when none waits.
 const int16_t *audio_rec_take(size_t *samples);
 
+// Wake word (wake.c, ESP32-P4 only). The mic task calls the listener with every 20 ms chunk
+// (320 stereo frames, L/R, 16 kHz) while one is set, from its own task (core 0). Before a sound
+// or spoken answer opens the speaker, the mic task closes the mic: play() waits up to 300 ms for
+// that (skipping the sound if it does not happen), so the listener sees no chunks while the
+// speaker plays.
+typedef void (*audio_mic_listener_t)(const int16_t *lr, int frames);
+void audio_mic_set_listener(audio_mic_listener_t fn);
+// True while a sound or a spoken answer has the speaker.
+bool audio_output_busy(void);
+// Like audio_rec_start, but the samples come from audio_rec_push (the wake word's
+// processed audio) instead of the mic.
+bool audio_rec_start_external(void);
+// Appends mono 16 kHz samples to an external recording. Returns false once it has ended (a
+// stop request, the length cap, or an abort): the recording is then final (audio_rec_finished).
+// n == 0 only checks for a stop.
+bool audio_rec_push(const int16_t *mono, size_t n);
+
 // ---- sounds.c: settings and events ----
 sound_t sound_from_name(const char *name);
 // The "sound" object of the layout message: {mute, volume, alert, timer, reminder, remind_min}.

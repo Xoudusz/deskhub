@@ -18,6 +18,7 @@
 #include "hub_dispatch.h"
 #include "hub_model.h"
 #include "hubcfg.h"
+#include "wake.h"
 #include "net.h"
 #include "ota.h"
 #include "pair.h"
@@ -97,6 +98,7 @@ static void on_text(int fd, char *text)
             s_last_rx_ms = now_ms();
             ESP_LOGI(TAG, "companion connected (fd %d)", fd);
             send_hello_ok();
+            wake_announce();   // the companion shows the wake word switch from this
         } else {
             ESP_LOGW(TAG, "wrong token from fd %d", fd);
             httpd_sess_trigger_close(s_server, fd);

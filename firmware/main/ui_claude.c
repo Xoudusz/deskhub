@@ -7,6 +7,7 @@
 #include "icons.h"
 #include "ui_internal.h"
 #include "voice.h"
+#include "wake.h"
 
 #define CARD_W ((CONTENT_W - 2 * 12) / 3)
 #define TOP_H (UI_COMPACT ? 150 : 166)
@@ -21,6 +22,7 @@ bool g_voice_enabled;
 #define MIC_BTN 32
 typedef struct {
     lv_obj_t *btn, *btn_icon;    // mic / stop, over the panel
+    lv_obj_t *wake_btn, *wake_icon;   // wake word switch, left of the mic button (wake.c)
     lv_obj_t *root;              // the panel (covers the history card)
     lv_obj_t *dot, *icon, *title, *bar, *time, *body, *hint;
 } voice_panel_t;
@@ -183,6 +185,22 @@ static void voice_btn_cb(lv_event_t *e)
     voice_toggle();
 }
 
+// The wake word switch: "hearing" when "Computer" is listened for, mic off when not.
+static void wake_ui_refresh(void)
+{
+    const bool on = wake_enabled();
+    set_shown(s_v.wake_btn, g_voice_enabled && wake_available());
+    set_text(s_v.wake_icon, on ? ICON_HEARING : ICON_MIC_OFF);
+    lv_obj_set_style_text_color(s_v.wake_icon, lv_color_hex(on ? COL_ACCENT : COL_MUTED), 0);
+}
+
+static void wake_btn_cb(lv_event_t *e)
+{
+    (void)e;
+    wake_set_enabled(!wake_enabled());
+    wake_ui_refresh();
+}
+
 // Tap the panel to close a transcript, an answer (stops its speech) or an error.
 static void voice_panel_cb(lv_event_t *e)
 {
@@ -211,11 +229,179 @@ static void voice_live(void)
     if (lv_obj_get_style_bg_opa(s_v.dot, 0) != opa) lv_obj_set_style_bg_opa(s_v.dot, opa, 0);
 }
 
+static void overlay_refresh(void);
+
 static void voice_timer_cb(lv_timer_t *t)
 {
     (void)t;
     voice_poll();
     voice_live();
+    wake_ui_refresh();   // also shows changes from the companion
+    overlay_refresh();   // and the page the user is on
+}
+
+// The text and icon of the current voice state. The panel and the overlay show the same.
+typedef struct {
+    const char *icon, *title, *body, *hint;
+    uint32_t icon_col, body_col;
+    char buf[2 * HUB_VOICE_TEXT + 8];   // an error under a transcript
+    char timer_hint[40];
+} voice_view_t;
+static voice_view_t s_view;
+
+static void voice_view(voice_view_t *v)
+{
+    v->icon = ICON_MIC;
+    v->title = "";
+    v->body = "";
+    v->hint = "Tap to close";
+    v->icon_col = COL_MUTED;
+    v->body_col = COL_MUTED;
+    switch (g_voice.state) {
+    case VOICE_LISTENING:
+        v->title = "Listening";
+        v->hint = "Tap stop to send";
+        break;
+    case VOICE_WORKING:
+        v->icon = ICON_HOURGLASS_BOTTOM;
+        v->title = "Transcribing...";
+        v->body = "Your PC turns the recording into text";
+        v->hint = "";
+        break;
+    case VOICE_DONE:
+        if (g_voice.text[0]) {
+            v->icon = ICON_CHECK;
+            v->icon_col = COL_GOOD;
+            v->title = "You said";
+            v->body = g_voice.text;
+            v->body_col = COL_TEXT;
+        } else {
+            v->title = "Nothing heard";
+            v->body = "Tap the mic and speak a little closer to the board";
+        }
+        break;
+    case VOICE_THINKING:
+        v->icon = ICON_HOURGLASS_BOTTOM;
+        v->title = "Thinking...";
+        v->body = g_voice.text;
+        v->hint = "";
+        break;
+    case VOICE_ANSWER:
+        v->icon = ICON_CHECK;
+        v->icon_col = COL_GOOD;
+        v->title = g_voice.text;
+        v->body = g_voice.answer;
+        v->body_col = COL_TEXT;
+        if (g_voice.timer_s > 0) {
+            char t[16];
+            ui_fmt_duration(t, sizeof(t), g_voice.timer_s);
+            snprintf(v->timer_hint, sizeof(v->timer_hint), "Timer %s started", t);
+            v->hint = v->timer_hint;
+        }
+        break;
+    default: {   // VOICE_ERROR: the error, under the transcript when there is one
+        v->icon = ICON_ERROR;
+        v->icon_col = COL_BAD;
+        v->title = "Voice input failed";
+        const char *err = g_voice.answer[0] ? g_voice.answer : "Something went wrong";
+        if (g_voice.text[0]) {
+            snprintf(v->buf, sizeof(v->buf), "\"%s\"\n%s", g_voice.text, err);
+            v->body = v->buf;
+        } else {
+            v->body = err;
+        }
+        v->body_col = COL_TEXT;
+        break;
+    }
+    }
+}
+
+// ---- voice overlay ---------------------------------------------------------------
+// The same panel over another page: a wake-word recording, or a tap elsewhere. It sits on the
+// top layer and follows the voice state; the AI page keeps its own panel.
+
+typedef struct {
+    lv_obj_t *root, *head, *dot, *icon, *title, *bar, *time, *body, *hint;
+} overlay_t;
+static overlay_t s_ov;
+
+// A tap works as on the panel: listening stops and sends, otherwise it closes (and stops a reply).
+static void overlay_cb(lv_event_t *e)
+{
+    (void)e;
+    if (g_voice.state == VOICE_LISTENING) voice_toggle();
+    else voice_panel_cb(NULL);
+}
+
+static void overlay_create(void)
+{
+    lv_obj_t *p = ui_card(lv_layer_top());
+    s_ov.root = p;
+    lv_obj_set_size(p, CONTENT_W, LV_SIZE_CONTENT);
+    lv_obj_align(p, LV_ALIGN_TOP_MID, 0, PAD);
+    lv_obj_set_flex_flow(p, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(p, 12, 0);
+    lv_obj_add_flag(p, LV_OBJ_FLAG_HIDDEN | LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(p, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_event_cb(p, overlay_cb, LV_EVENT_CLICKED, NULL);
+
+    // Header row: the red dot or the icon, then the title.
+    s_ov.head = lv_obj_create(p);
+    lv_obj_remove_style_all(s_ov.head);
+    lv_obj_set_size(s_ov.head, LV_PCT(100), LV_SIZE_CONTENT);
+    lv_obj_set_flex_flow(s_ov.head, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(s_ov.head, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_column(s_ov.head, 12, 0);
+    s_ov.dot = lv_obj_create(s_ov.head);
+    lv_obj_remove_style_all(s_ov.dot);
+    lv_obj_set_size(s_ov.dot, 12, 12);
+    lv_obj_set_style_radius(s_ov.dot, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(s_ov.dot, lv_color_hex(COL_BAD), 0);
+    lv_obj_set_style_bg_opa(s_ov.dot, LV_OPA_COVER, 0);
+    s_ov.icon = ui_label(s_ov.head, g_icon_24, COL_MUTED, ICON_MIC);
+    s_ov.title = ui_label(s_ov.head, g_font_24, COL_TEXT, "");
+
+    s_ov.bar = ui_bar(p, COL_ACCENT2);
+    lv_obj_set_width(s_ov.bar, LV_PCT(100));
+    s_ov.time = ui_label(p, g_font_20, COL_MUTED, "");
+    s_ov.body = ui_label(p, g_font_20, COL_TEXT, "");
+    lv_obj_set_width(s_ov.body, LV_PCT(100));
+    lv_label_set_long_mode(s_ov.body, LV_LABEL_LONG_WRAP);
+    s_ov.hint = ui_label(p, g_font_14, COL_MUTED, "");
+}
+
+// Shown while the AI page is not on screen and the voice state is not idle.
+static void overlay_refresh(void)
+{
+    const hub_voice_state_t st = g_voice.state;
+    const bool show = s_ov.root && st != VOICE_IDLE && !ui_ai_page_shown();
+    set_shown(s_ov.root, show);
+    if (!show) return;
+    voice_view(&s_view);
+    const bool listening = st == VOICE_LISTENING;
+    set_shown(s_ov.dot, listening);
+    set_shown(s_ov.icon, !listening);
+    set_shown(s_ov.bar, listening);
+    set_shown(s_ov.time, listening);
+    set_shown(s_ov.body, !listening);
+    set_text(s_ov.icon, s_view.icon);
+    lv_obj_set_style_text_color(s_ov.icon, lv_color_hex(s_view.icon_col), 0);
+    set_text(s_ov.title, s_view.title);
+    set_text(s_ov.body, s_view.body);
+    lv_obj_set_style_text_color(s_ov.body, lv_color_hex(s_view.body_col), 0);
+    set_text(s_ov.hint, s_view.hint);
+    if (listening) {
+        const int level = g_voice.level < 0 ? 0 : g_voice.level > 100 ? 100 : g_voice.level;
+        lv_bar_set_value(s_ov.bar, level, LV_ANIM_OFF);
+        const int max_s = HUB_VOICE_MAX_MS / 1000;
+        int s = g_voice.elapsed_ms / 1000;
+        s = s < 0 ? 0 : s > max_s ? max_s : s;
+        char buf[32];
+        snprintf(buf, sizeof(buf), "0:%02d / 0:%02d", s, max_s);
+        set_text(s_ov.time, buf);
+        lv_opa_t opa = (g_voice.elapsed_ms / 500) & 1 ? LV_OPA_30 : LV_OPA_COVER;
+        if (lv_obj_get_style_bg_opa(s_ov.dot, 0) != opa) lv_obj_set_style_bg_opa(s_ov.dot, opa, 0);
+    }
 }
 
 void voice_ui_refresh(void)
@@ -227,82 +413,23 @@ void voice_ui_refresh(void)
     set_shown(s_v.btn, can && g_pc_online && st != VOICE_WORKING && st != VOICE_THINKING);
     set_text(s_v.btn_icon, st == VOICE_LISTENING ? ICON_STOP : ICON_MIC);
     set_shown(s_v.root, st != VOICE_IDLE);
-    if (st == VOICE_IDLE) return;
-
-    const bool listening = st == VOICE_LISTENING;
-    set_shown(s_v.dot, listening);
-    set_shown(s_v.icon, !listening);
-    set_shown(s_v.bar, listening);
-    set_shown(s_v.time, listening);
-    set_shown(s_v.body, !listening);
-    const char *icon = ICON_MIC, *title = "", *body = "", *hint = "Tap to close";
-    uint32_t icon_col = COL_MUTED, body_col = COL_MUTED;
-    static char buf[2 * HUB_VOICE_TEXT + 8];
-    char timer_hint[40];
-    switch (st) {
-    case VOICE_LISTENING:
-        title = "Listening";
-        hint = "Tap stop to send";
-        break;
-    case VOICE_WORKING:
-        icon = ICON_HOURGLASS_BOTTOM;
-        title = "Transcribing...";
-        body = "Your PC turns the recording into text";
-        hint = "";
-        break;
-    case VOICE_DONE:
-        if (g_voice.text[0]) {
-            icon = ICON_CHECK;
-            icon_col = COL_GOOD;
-            title = "You said";
-            body = g_voice.text;
-            body_col = COL_TEXT;
-        } else {
-            title = "Nothing heard";
-            body = "Tap the mic and speak a little closer to the board";
-        }
-        break;
-    case VOICE_THINKING:
-        icon = ICON_HOURGLASS_BOTTOM;
-        title = "Thinking...";
-        body = g_voice.text;
-        hint = "";
-        break;
-    case VOICE_ANSWER:
-        icon = ICON_CHECK;
-        icon_col = COL_GOOD;
-        title = g_voice.text;
-        body = g_voice.answer;
-        body_col = COL_TEXT;
-        if (g_voice.timer_s > 0) {
-            char t[16];
-            ui_fmt_duration(t, sizeof(t), g_voice.timer_s);
-            snprintf(timer_hint, sizeof(timer_hint), "Timer %s started", t);
-            hint = timer_hint;
-        }
-        break;
-    default: {   // VOICE_ERROR: the error, under the transcript when there is one
-        icon = ICON_ERROR;
-        icon_col = COL_BAD;
-        title = "Voice input failed";
-        const char *err = g_voice.answer[0] ? g_voice.answer : "Something went wrong";
-        if (g_voice.text[0]) {
-            snprintf(buf, sizeof(buf), "\"%s\"\n%s", g_voice.text, err);
-            body = buf;
-        } else {
-            body = err;
-        }
-        body_col = COL_TEXT;
-        break;
+    if (st != VOICE_IDLE) {
+        const bool listening = st == VOICE_LISTENING;
+        set_shown(s_v.dot, listening);
+        set_shown(s_v.icon, !listening);
+        set_shown(s_v.bar, listening);
+        set_shown(s_v.time, listening);
+        set_shown(s_v.body, !listening);
+        voice_view(&s_view);
+        set_text(s_v.icon, s_view.icon);
+        lv_obj_set_style_text_color(s_v.icon, lv_color_hex(s_view.icon_col), 0);
+        set_text(s_v.title, s_view.title);
+        set_text(s_v.body, s_view.body);
+        lv_obj_set_style_text_color(s_v.body, lv_color_hex(s_view.body_col), 0);
+        set_text(s_v.hint, s_view.hint);
+        voice_live();
     }
-    }
-    set_text(s_v.icon, icon);
-    lv_obj_set_style_text_color(s_v.icon, lv_color_hex(icon_col), 0);
-    set_text(s_v.title, title);
-    set_text(s_v.body, body);
-    lv_obj_set_style_text_color(s_v.body, lv_color_hex(body_col), 0);
-    set_text(s_v.hint, hint);
-    voice_live();
+    overlay_refresh();
 }
 
 void ui_set_voice(bool enabled)
@@ -407,6 +534,11 @@ static void voice_create(lv_obj_t *hist, int card_h)
     s_v.btn = ui_round_button(hist, MIC_BTN, COL_ACCENT, g_icon_24, ICON_MIC, voice_btn_cb, NULL);
     s_v.btn_icon = lv_obj_get_child(s_v.btn, 0);
     lv_obj_align(s_v.btn, LV_ALIGN_TOP_RIGHT, 0, -(MIC_BTN - lv_font_get_line_height(g_font_14)) / 2);
+    s_v.wake_btn = ui_round_button(hist, MIC_BTN, COL_CARD_HI, g_icon_24, ICON_MIC_OFF, wake_btn_cb, NULL);
+    s_v.wake_icon = lv_obj_get_child(s_v.wake_btn, 0);
+    lv_obj_align(s_v.wake_btn, LV_ALIGN_TOP_RIGHT, -(MIC_BTN + 12), -(MIC_BTN - lv_font_get_line_height(g_font_14)) / 2);
+    wake_ui_refresh();
+    overlay_create();
 
     lv_timer_create(voice_timer_cb, 100, NULL);
 }

@@ -318,7 +318,9 @@ dots), then the level bar (`ui_bar`, `data.series-1`) with "0:07 / 0:10" (20,
 transcript while thinking `text-muted`; an error under a known transcript shows it quoted
 first), and a 14 px `text-muted` hint at the bottom ("Tap to close", "Timer 5:00 started").
 The mic button hides while transcribing or thinking and stays over an answer (a tap stops the
-speech and records again). A tap on the panel closes it (and stops a spoken answer).
+speech and records again). A tap on the panel closes it (and stops a spoken answer). Off the AI
+page (a wake-word recording, or a tap elsewhere) the same panel shows as an overlay card at the
+top of the page, under the same rules; a tap on it stops a listening recording or closes it.
 
 App components (`styles.css`, `settings.css`): card `.swc` (1 px line, radius 10, header tinted
 accent 10 %, uppercase accent label), row `.swr`, button (panel, 1 px line, radius 8; `.on` =

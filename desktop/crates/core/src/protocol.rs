@@ -58,7 +58,18 @@ pub enum Incoming {
     /// What the board knows (time, city, weather) for the next spoken question: the whole
     /// `voice_context` object.
     VoiceContext(Value),
+    /// The board's "Computer" wake word: its state, sent when the user flips it on the board
+    /// and once after connect. `available` false: the board can't do it now (the switch stays off).
+    Wake {
+        on: bool,
+        available: bool,
+    },
     Other(Value),
+}
+
+/// The wake word switch, app -> board (sent on change and after every connect).
+pub fn wake_message(on: bool) -> Value {
+    json!({"type": "wake", "on": on})
 }
 
 impl Incoming {
@@ -98,6 +109,11 @@ fn parse(v: &Value) -> Option<Incoming> {
             }
             Incoming::VoiceContext(v.clone())
         }
+        "wake" => Incoming::Wake {
+            on: v.get("on")?.as_bool()?,
+            // Missing = not available (the switch stays disabled).
+            available: v.get("available").and_then(Value::as_bool).unwrap_or(false),
+        },
         _ => return None,
     })
 }
@@ -114,6 +130,24 @@ mod tests {
         let mut f = VOICE_MAGIC.to_vec();
         f.extend_from_slice(pcm);
         f
+    }
+
+    #[test]
+    fn wake_message_both_ways() {
+        assert_eq!(wake_message(true), json!({"type": "wake", "on": true}));
+        assert_eq!(wake_message(false), json!({"type": "wake", "on": false}));
+        assert_eq!(
+            Incoming::from_value(json!({"type": "wake", "on": false, "available": true})),
+            Incoming::Wake { on: false, available: true }
+        );
+        // Missing "available": not available.
+        assert_eq!(
+            Incoming::from_value(json!({"type": "wake", "on": true})),
+            Incoming::Wake { on: true, available: false }
+        );
+        // Wrong or missing field: not a wake message.
+        let bad = json!({"type": "wake", "on": "yes"});
+        assert_eq!(Incoming::from_value(bad.clone()), Incoming::Other(bad));
     }
 
     #[test]

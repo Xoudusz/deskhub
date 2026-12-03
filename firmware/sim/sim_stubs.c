@@ -147,6 +147,7 @@ void hub_server_send(const char *json) { (void)json; }
 void voice_toggle(void) {}
 void voice_abort(void) {}
 void voice_poll(void) {}
+bool voice_wake_session(void) { return false; }
 
 // ---- ota ----------------------------------------------------------------------
 void ota_register(httpd_handle_t server) { (void)server; }

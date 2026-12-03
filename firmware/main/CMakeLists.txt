@@ -1,11 +1,11 @@
 # One board file per target: board.c for the ESP32-S3 4.3B, board_p4.c for the
 # ESP32-P4 4.3 (its Wi-Fi comes from esp_wifi_remote, which provides esp_wifi).
 if(IDF_TARGET STREQUAL "esp32p4")
-    set(board_src "board_p4.c" "audio.c")
-    set(board_requires esp_driver_ledc esp_hw_support esp_driver_i2s)
+    set(board_src "board_p4.c" "audio.c" "wake.c")
+    set(board_requires esp_driver_ledc esp_hw_support esp_driver_i2s esp_partition espressif__esp-sr)
 else()
-    # No speaker codec on the S3 board: sounds are no-ops.
-    set(board_src "board.c" "audio_none.c")
+    # No speaker codec on the S3 board: sounds are no-ops. No wake word either (wake_none.c).
+    set(board_src "board.c" "audio_none.c" "wake_none.c")
     set(board_requires "")
 endif()
 
@@ -18,6 +18,25 @@ idf_component_register(
              esp_http_server esp_http_client esp-tls json esp_timer app_update esp_app_format bootloader_support esp_driver_uart esp_driver_usb_serial_jtag
              ${board_requires}
 )
+
+# Speech models for the wake word (wake.c), ESP32-P4 only. esp-sr packs them into
+# build/srmodels/srmodels.bin only when partitions.csv has a "model" line, and it must not have
+# one (the partition table is fixed), so its packer runs here. The app embeds the result and
+# wake.c copies it to a runtime partition at boot.
+if(IDF_TARGET STREQUAL "esp32p4")
+    idf_component_get_property(sr_dir espressif__esp-sr COMPONENT_DIR)
+    idf_build_get_property(build_dir BUILD_DIR)
+    set(sr_image "${build_dir}/srmodels/srmodels.bin")
+    add_custom_command(
+        OUTPUT "${sr_image}"
+        COMMAND ${PYTHON} "${sr_dir}/model/movemodel.py" -d1 "${SDKCONFIG}" -d2 "${sr_dir}" -d3 "${build_dir}"
+        DEPENDS "${SDKCONFIG}" "${sr_dir}/model/movemodel.py"
+        COMMENT "Packing the speech models (wake word, VAD)"
+        VERBATIM)
+    add_custom_target(deskhub_srmodels DEPENDS "${sr_image}")
+    add_dependencies(${COMPONENT_LIB} deskhub_srmodels)
+    target_add_binary_data(${COMPONENT_LIB} "${sr_image}" BINARY)
+endif()
 
 # Board variant for the release image picker (build.sh: s3, p4rev1, p4rev3).
 if(DEFINED HUB_VARIANT)

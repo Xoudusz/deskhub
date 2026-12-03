@@ -235,6 +235,7 @@ mod tests {
             variant: variant.map(str::to_string),
             creds: creds.map(str::to_string),
             location: None::<Location>,
+            wake: false,
         }
     }
 

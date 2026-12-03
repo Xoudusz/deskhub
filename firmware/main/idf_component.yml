@@ -21,3 +21,8 @@ dependencies:
     version: "~1.5"
     rules:
       - if: "target == esp32p4"
+  # Wake word "Computer" and voice activity detection (wake.c). Pinned: 2.6.2 is too new.
+  espressif/esp-sr:
+    version: "==2.6.1"
+    rules:
+      - if: "target == esp32p4"

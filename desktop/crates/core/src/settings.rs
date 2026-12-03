@@ -226,6 +226,10 @@ pub struct Ai {
     /// The board speaks a short answer from the local assistant (deskhub-voice /v1/answer).
     /// Off: it only shows the transcript.
     pub voice_answers: bool,
+    /// The board's "Computer" wake word: None = never set (the board keeps its own value,
+    /// on by default). Set by the switch here or by the board (its wake message), and
+    /// resent to the board after every connect once set.
+    pub wake_word: Option<bool>,
 }
 
 impl Default for Ai {
@@ -240,6 +244,7 @@ impl Default for Ai {
             voice: false,
             voice_url: String::new(),
             voice_answers: true,
+            wake_word: None,
         }
     }
 }
@@ -642,6 +647,16 @@ impl Settings {
     /// Apply a frontend patch: one level deep per section (`{"display": {"brightness": 50}}`).
     /// Unknown keys are ignored. A value of the wrong type is skipped and the rest still apply.
     /// Brightness is clamped after the merge.
+    /// The board changed its wake word: set only that field. Returns false when it already
+    /// had that value (nothing to save).
+    pub fn set_wake_word(&mut self, on: bool) -> bool {
+        if self.ai.wake_word == Some(on) {
+            return false;
+        }
+        self.ai.wake_word = Some(on);
+        true
+    }
+
     pub fn merge_patch(&mut self, patch: Value) {
         let Value::Object(entries) = patch else {
             return;
@@ -708,6 +723,9 @@ pub struct Status {
     /// The location the board uses now (hello_ok; `enabled` is false).
     #[serde(default)]
     pub location: Option<Location>,
+    /// The board sent a wake message on this connection (firmware with the wake word).
+    #[serde(default)]
+    pub wake: bool,
 }
 
 impl Status {
@@ -721,6 +739,7 @@ impl Status {
             variant: None,
             creds: None,
             location: None,
+            wake: false,
         }
     }
 }
@@ -1279,6 +1298,30 @@ mod tests {
         assert!(old.ai.voice_answers, "answers default on, old files load");
         s.merge_patch(json!({"ai": {"voice_answers": false}}));
         assert!(!s.ai.voice_answers);
+    }
+
+    #[test]
+    fn wake_word_unset_until_changed_and_old_files_load() {
+        let old: Settings = serde_json::from_value(json!({"ai": {"voice": true}})).unwrap();
+        assert_eq!(old.ai.wake_word, None);
+        let mut s = Settings::default();
+        assert_eq!(s.ai.wake_word, None);
+        s.merge_patch(json!({"ai": {"wake_word": false}}));
+        assert_eq!(s.ai.wake_word, Some(false));
+        let back: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back.ai.wake_word, Some(false));
+    }
+
+    #[test]
+    fn set_wake_word_changes_only_that_field() {
+        let mut s = Settings::default();
+        s.ai.voice_url = "http://h:8792".into();
+        assert!(s.set_wake_word(false), "unset -> changed");
+        assert_eq!(s.ai.wake_word, Some(false));
+        assert_eq!(s.ai.voice_url, "http://h:8792", "other fields untouched");
+        assert!(!s.set_wake_word(false), "same value -> nothing to save");
+        assert!(s.set_wake_word(true));
+        assert_eq!(s.ai.wake_word, Some(true));
     }
 
     #[test]
