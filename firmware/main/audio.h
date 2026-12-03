@@ -25,17 +25,19 @@ void audio_play(sound_t s);
 // Like audio_play, but cuts off a spoken answer instead of being skipped (the timer alarm).
 void audio_play_alarm(sound_t s);
 
-// Spoken answers (voice.c): 16 kHz mono 16-bit PCM from the app, copied to PSRAM (a newer
-// clip replaces one still playing) and played on the audio task at the sound volume.
-// Returns at once; false while recording, without a speaker or without memory.
+// Spoken answers (voice.c): 16 kHz mono 16-bit PCM from the app, copied to PSRAM and queued
+// in arrival order (up to 16 clips; a clip arriving when the queue is full is dropped). The
+// audio task plays them back to back at the sound volume. Returns at once; false while
+// recording, without a speaker, without memory or when the queue is full.
 bool audio_play_pcm(const int16_t *mono16k, size_t n);
 // Copies PCM into PSRAM without a lock; NULL on bad args or no memory.
 int16_t *audio_clip_copy(const int16_t *mono16k, size_t n);
-// Plays a copy from audio_clip_copy and takes ownership; frees it on every refusal.
+// Appends a copy from audio_clip_copy to the spoken-answer queue (same rules as
+// audio_play_pcm) and takes ownership: frees it on every refusal.
 bool audio_play_clip(int16_t *owned, size_t n);
-// Stops the clip and frees it. Safe when none plays.
+// Stops the clip playing and empties the queue, freeing every clip. Safe when none plays.
 void audio_stop_clip(void);
-// A clip is queued or playing.
+// A clip is queued or playing (true until the queue is empty).
 bool audio_clip_active(void);
 
 // Microphone (P4 board: ES7210). The mic is powered only while a recording runs.

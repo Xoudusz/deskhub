@@ -14,8 +14,11 @@ import io
 import json
 import math
 import os
+import queue
 import re
 import secrets
+import select
+import socket
 import sys
 import threading
 import time
@@ -1149,9 +1152,15 @@ PREWARM_TIMER_MINUTES = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 15, 20, 25, 30, 45, 
 PREWARM_RETRY_SECS = 1.0  # a busy voice: retry the prewarm item after this
 
 
-def prewarm_timer_tts(tts, after=None):
+PREWARM_GAP_SECS = 0.3  # between prewarm items: a live answer that waits gets the voice in between
+
+
+def prewarm_timer_tts(tts, after=None, busy=None):
     """Synthesize the timer confirmations (both languages) into the Tts cache.
     Runs in a background thread that waits for `after` (the warm_tts thread) first.
+    Before each item it waits while a live caller is waiting for or holding the voice, or while
+    busy() says an answer is running (a Python lock is not fair: without this, prewarm would
+    keep re-taking the voice and a live answer would wait for all items).
     Returns the thread. Errors are logged by type only."""
     def run():
         if after is not None:
@@ -1159,18 +1168,21 @@ def prewarm_timer_tts(tts, after=None):
         pending = [(speech_text(timer_confirmation(m * 60, lang), lang), lang)
                    for m in PREWARM_TIMER_MINUTES for lang in ("de", "en")]
         while pending:
-            busy = []
+            retry = []
             for text, lang in pending:
                 if tts.is_cached(text, lang):
                     continue
+                while tts.live_waiting() or (busy is not None and busy()):
+                    time.sleep(0.05)  # a live answer goes first
                 try:
                     tts.synthesize(text, lang, lock_timeout=0)  # never wait behind a live answer
                 except TimeoutError:
-                    busy.append((text, lang))  # voice in use: try this item again later
+                    retry.append((text, lang))  # voice in use: try this item again later
                 except Exception as e:
                     print(f"deskhub-voice: timer prewarm failed ({lang}): {type(e).__name__}",
                           file=sys.stderr, flush=True)
-            pending = busy
+                time.sleep(PREWARM_GAP_SECS)
+            pending = retry
             if pending:
                 time.sleep(PREWARM_RETRY_SECS)
 
@@ -1230,19 +1242,19 @@ def round_timeout(deadline, clock) -> float:
     return min(left, OLLAMA_TIMEOUT)
 
 
-def answer_question(cfg, text, lang, ctx, memory, chat=ollama_chat, deadline=None,
-                    clock=time.monotonic):
-    """Return (answer, timer_seconds or None, tool names). Raises LlmError.
-
-    deadline (clock() time): each Ollama round gets only the time that is left.
-    Weather questions with board weather get a fixed sentence: no Ollama call, no timer.
-    """
+def fixed_answer(text, lang, ctx):
+    """(answer, timer_seconds, tool names) for questions answered without the LLM; else None."""
     if is_weather_question(text) and has_weather(ctx):
         return weather_answer(ctx, lang, text), None, ["weather"]
     timer = parse_timer(text, lang)
     if timer is not None:  # a clear timer request: no LLM call
         return timer_confirmation(timer, lang), timer, ["start_timer"]
-    messages =[{"role": "system", "content": build_system_prompt(lang, ctx, text)}]
+    return None
+
+
+def build_messages(lang, ctx, text, memory):
+    """System prompt, the remembered turns of this language, then the question."""
+    messages = [{"role": "system", "content": build_system_prompt(lang, ctx, text)}]
     for q, a in memory.history(lang):
         messages.append({"role": "user", "content": q})
         messages.append({"role": "assistant", "content": a})
@@ -1251,6 +1263,20 @@ def answer_question(cfg, text, lang, ctx, memory, chat=ollama_chat, deadline=Non
         language = "German" if lang == "de" else "English"
         messages.append({"role": "system", "content": f"Answer the next question in {language}."})
     messages.append({"role": "user", "content": text})
+    return messages
+
+
+def answer_question(cfg, text, lang, ctx, memory, chat=ollama_chat, deadline=None,
+                    clock=time.monotonic):
+    """Return (answer, timer_seconds or None, tool names). Raises LlmError.
+
+    deadline (clock() time): each Ollama round gets only the time that is left.
+    Weather questions with board weather get a fixed sentence: no Ollama call, no timer.
+    """
+    fixed = fixed_answer(text, lang, ctx)
+    if fixed is not None:
+        return fixed
+    messages = build_messages(lang, ctx, text, memory)
     msg = chat(cfg, messages, tools=TOOLS, timeout=round_timeout(deadline, clock))
     timer = None
     used = []
@@ -1273,6 +1299,165 @@ def answer_question(cfg, text, lang, ctx, memory, chat=ollama_chat, deadline=Non
     if not answer:
         raise LlmError("empty")
     return answer, timer, used
+
+
+_SOCK_HOOK_WARNED = []  # the "no socket hook" notice is logged once per process
+
+
+def ollama_chat_stream(cfg, messages, tools=None, options=None, timeout=OLLAMA_TIMEOUT,
+                       deadline=None, clock=time.monotonic, cancel=None):
+    """POST /api/chat with stream true; yield the message dict of each NDJSON line up to done.
+    Before each read the socket timeout is what is left of the budget (at most timeout), and
+    the stream stops early when cancel is set (closing the connection).
+    Raises LlmError: connect or read failure, a bad line, the budget spent, or a stream that
+    ends before done."""
+    body = {
+        "model": cfg["model"],
+        "messages": messages,
+        "stream": True,
+        "keep_alive": cfg["keep_alive"],
+        "options": options or {"temperature": 0.3, "num_predict": 120, "num_ctx": 2048},
+    }
+    if tools:
+        body["tools"] = tools
+    req = urllib.request.Request(
+        cfg["url"].rstrip("/") + "/api/chat",
+        data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        resp = urllib.request.urlopen(req, timeout=timeout)
+    except (OSError, ValueError) as e:
+        raise LlmError(type(e).__name__) from e
+    with resp:
+        while True:
+            if cancel is not None and cancel.is_set():
+                return  # the caller is gone: leaving the with-block closes the connection
+            left = timeout if deadline is None else min(timeout, deadline - clock())
+            if left <= 0:
+                raise LlmError("deadline")
+            try:
+                resp.fp.raw._sock.settimeout(left)  # this read may wait at most what is left
+            except AttributeError:
+                if not _SOCK_HOOK_WARNED:
+                    _SOCK_HOOK_WARNED.append(True)
+                    print("voice: Ollama stream has no socket hook; reads use the round timeout",
+                          file=sys.stderr, flush=True)
+            try:
+                raw = resp.readline()
+            except (OSError, ValueError) as e:
+                raise LlmError(type(e).__name__) from e
+            if raw == b"":
+                raise LlmError("truncated")
+            if not raw.strip():
+                continue
+            try:
+                obj = json.loads(raw.decode("utf-8"), strict=False)
+            except ValueError as e:
+                raise LlmError("json") from e
+            if not isinstance(obj, dict):
+                raise LlmError("shape")
+            msg = obj.get("message")
+            if isinstance(msg, dict):
+                yield msg
+            if obj.get("done") is True:
+                return
+
+
+class _Cutter:
+    """Streamed answer text -> speakable pieces. A piece ends at the first cut (_sentence_cuts)
+    that leaves at least SEGMENT_MIN_WORDS words. A cut at the very end of the text waits for
+    more text, so "12." followed by "5" is not split."""
+
+    def __init__(self):
+        self.pending = ""
+
+    def feed(self, chunk):
+        self.pending += chunk
+        out = []
+        while True:
+            cut = next((c for c in _sentence_cuts(self.pending)
+                        if c < len(self.pending) and len(self.pending[:c].split()) >= SEGMENT_MIN_WORDS),
+                       None)
+            if cut is None:
+                return out
+            piece = strip_for_tts(self.pending[:cut])
+            self.pending = self.pending[cut:]
+            if piece:
+                out.append(piece)
+
+    def flush(self):
+        piece = strip_for_tts(self.pending)
+        self.pending = ""
+        return [piece] if piece else []
+
+
+def _spoken_round(chat_stream, cfg, messages, tools, deadline, clock, cancel):
+    """One streamed Ollama round. Yields speakable pieces as the text arrives and returns
+    (tool_calls, raw text). The tail is flushed only when the round has no tool calls."""
+    cutter = _Cutter()
+    calls = []
+    parts = []
+    stream = chat_stream(cfg, messages, tools=tools, timeout=round_timeout(deadline, clock),
+                         deadline=deadline, clock=clock, cancel=cancel)
+    for msg in stream:
+        if cancel is not None and cancel.is_set():
+            return [], ""
+        if deadline is not None and clock() > deadline:
+            raise LlmError("deadline")
+        got = msg.get("tool_calls")
+        if isinstance(got, list) and got:
+            calls.extend(got)
+        content = msg.get("content")
+        if isinstance(content, str) and content:
+            parts.append(content)
+            yield from cutter.feed(content)
+    # The tail is spoken even when the round asks for tools: it is part of the answer.
+    yield from cutter.flush()
+    return calls, "".join(parts)
+
+
+def answer_stream(cfg, text, lang, ctx, memory, chat_stream=ollama_chat_stream, deadline=None,
+                  clock=time.monotonic, result=None, cancel=None):
+    """Generator of speakable pieces for one question, in order. Fills `result` with answer,
+    timer and used (tool names) at the end. Fixed answers (weather, timer) yield their speech
+    segments; LLM answers yield each sentence as soon as the stream has it. Tools run in round 1
+    (streamed); round 2 streams without tools. Raises LlmError. Returns early once cancel is set."""
+    result = {} if result is None else result
+    fixed = fixed_answer(text, lang, ctx)
+    if fixed is not None:
+        answer, timer, used = fixed
+        result.update(answer=answer, timer=timer, used=used)
+        for seg, _pause in speech_segments(answer):
+            yield seg
+        return
+    messages = build_messages(lang, ctx, text, memory)
+    timer = None
+    used = []
+    calls, first = yield from _spoken_round(chat_stream, cfg, messages, TOOLS, deadline, clock, cancel)
+    parts = [first]  # everything spoken, in order: the answer and memory get all of it
+    if calls:
+        messages.append({"role": "assistant", "content": first, "tool_calls": calls})
+        for call in calls:
+            fn = call.get("function") if isinstance(call, dict) else None
+            fn = fn if isinstance(fn, dict) else {}
+            name = fn.get("name")
+            res, t = run_tool(name, fn.get("arguments"))
+            used.append(str(name)[:40])
+            if t is not None:
+                timer = t
+            messages.append({"role": "tool", "tool_name": str(name or ""),
+                             "content": json.dumps(res, ensure_ascii=False)})
+        _calls, second = yield from _spoken_round(chat_stream, cfg, messages, None, deadline, clock,
+                                                  cancel)
+        parts.append(second)
+    if cancel is not None and cancel.is_set():
+        return
+    answer = strip_for_tts(" ".join(p for p in parts if p))
+    if not answer:
+        raise LlmError("empty")
+    result.update(answer=answer, timer=timer, used=used)
 
 
 MD_LINK = re.compile(r"\[([^\]]*)\]\([^)]*\)")
@@ -1304,14 +1489,42 @@ def resample_fft(x, rate, to=TTS_RATE):
     return np.fft.irfft(spec, n) * (n / len(x))
 
 
-def to_pcm16k(audio, rate) -> bytes:
-    """Float mono at rate -> s16le 16 kHz (FFT resample), peak-normalized to TTS_PEAK, capped at 15 s."""
+def resample_16k(audio, rate) -> np.ndarray:
+    """Float mono at rate -> float32 at TTS_RATE (FFT resample), capped at TTS_MAX_SECS."""
     audio = np.asarray(audio, dtype=np.float32).reshape(-1)
     audio = audio[: int(TTS_MAX_SECS * rate)]
     if len(audio) == 0:
-        return b""
+        return audio
     audio = resample_fft(audio.astype(np.float64), rate).astype(np.float32)
-    audio = audio[: TTS_MAX_SECS * TTS_RATE]
+    return audio[: TTS_MAX_SECS * TTS_RATE]
+
+
+class Loudness:
+    """Level of one streamed answer. The first audible clip sets the gain (TTS_PEAK at its peak);
+    later clips keep that gain, and a clip that would go above TTS_PEAK is scaled down to it."""
+
+    def __init__(self):
+        self.gain = None
+
+    def pcm(self, audio) -> bytes:
+        audio = np.asarray(audio, dtype=np.float32).reshape(-1)
+        peak = float(np.max(np.abs(audio))) if len(audio) else 0.0
+        if self.gain is None:
+            if peak < 1e-4:
+                return b""  # silence before the first audible clip: no gain yet
+            self.gain = TTS_PEAK / peak
+        out = audio * np.float32(self.gain)
+        top = float(np.max(np.abs(out))) if len(out) else 0.0
+        if top > TTS_PEAK:
+            out = out * np.float32(TTS_PEAK / top)
+        return (np.clip(out, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
+
+
+def to_pcm16k(audio, rate) -> bytes:
+    """Float mono at rate -> s16le 16 kHz (FFT resample), peak-normalized to TTS_PEAK, capped at 15 s."""
+    audio = resample_16k(audio, rate)
+    if len(audio) == 0:
+        return b""
     peak = float(np.max(np.abs(audio))) if len(audio) else 0.0
     if peak >= 1e-4:  # silence stays silent
         audio = audio * np.float32(TTS_PEAK / peak)
@@ -1429,6 +1642,8 @@ class Tts:
         self.lock = threading.Lock()
         self.cache = OrderedDict()  # (engine, voice, final speech text) -> (audio, rate), LRU
         self.cache_bytes = 0
+        self.live = 0  # live callers waiting for or holding the voice (prewarm yields to them)
+        self.live_lock = threading.Lock()
 
     def voice_key(self, lang):
         """(engine, voice name) for a language."""
@@ -1453,7 +1668,27 @@ class Tts:
             _k, dropped = self.cache.popitem(last=False)
             self.cache_bytes -= dropped[0].nbytes
 
+    def live_waiting(self) -> int:
+        """Live callers (any synth but lock_timeout=0) waiting for or holding the voice."""
+        with self.live_lock:
+            return self.live
+
+    def _count_live(self, delta):
+        with self.live_lock:
+            self.live += delta
+
     def synthesize(self, text, lang, lock_timeout=None, cancel=None):
+        """Counted as a live caller unless lock_timeout is 0 (prewarm), so prewarm yields to it."""
+        live = lock_timeout != 0
+        if live:
+            self._count_live(1)
+        try:
+            return self._synthesize(text, lang, lock_timeout, cancel)
+        finally:
+            if live:
+                self._count_live(-1)
+
+    def _synthesize(self, text, lang, lock_timeout=None, cancel=None):
         """Return (float32 mono audio, sample rate). lock_timeout: s to wait for an earlier synth.
         cancel: threading.Event; Supertonic stops at the next segment once it is set.
         Results are cached (LRU, TTS_CACHE_MAX); a cached text is returned without a synth."""
@@ -1586,35 +1821,100 @@ def speak(tts, text, lang, timeout=None):
     """
     if tts is None:
         return None
-    text = speech_text(text, lang)
+    res = _synth(tts, speech_text(text, lang), lang, timeout, threading.Event())
+    if res is None:
+        return None
+    try:
+        pcm = to_pcm16k(*res)
+    except Exception as e:
+        print(f"voice: tts failed: {type(e).__name__}", file=sys.stderr, flush=True)
+        return None
+    return base64.b64encode(pcm).decode("ascii") if pcm else None
+
+
+def _synth(tts, text, lang, timeout, cancel, stop=None):
+    """(float audio, rate) from tts.synthesize, or None on timeout, stop or failure (logged by
+    type). The synth runs in a worker thread: past timeout, or once `stop` (the request's cancel)
+    is set, the caller gives up and cancel is set, so Supertonic stops at its next segment."""
     result = {}
-    cancel = threading.Event()  # set on timeout: the synth stops at its next segment
 
     def work():
         try:
             if timeout is None:
-                audio, rate = tts.synthesize(text, lang, cancel=cancel)
+                result["res"] = tts.synthesize(text, lang, cancel=cancel)
             else:
-                audio, rate = tts.synthesize(text, lang, lock_timeout=timeout, cancel=cancel)
-            pcm = to_pcm16k(audio, rate)
-            result["audio"] = base64.b64encode(pcm).decode("ascii") if pcm else None
+                result["res"] = tts.synthesize(text, lang, lock_timeout=timeout, cancel=cancel)
         except Exception as e:
             result["error"] = type(e).__name__
 
     worker = threading.Thread(target=work, daemon=True)
     worker.start()
-    worker.join(timeout)
-    if worker.is_alive():
-        cancel.set()
-        print("voice: tts skipped: deadline", file=sys.stderr, flush=True)
-        return None
+    end = None if timeout is None else time.monotonic() + timeout
+    while worker.is_alive():
+        if stop is not None and stop.is_set():
+            cancel.set()
+            return None
+        if end is not None and time.monotonic() >= end:
+            cancel.set()
+            print("voice: tts skipped: deadline", file=sys.stderr, flush=True)
+            return None
+        worker.join(0.05)
     if result.get("error") == "TimeoutError":   # an earlier synth still holds the voice
         print("voice: tts skipped: deadline", file=sys.stderr, flush=True)
         return None
     if "error" in result:
         print(f"voice: tts failed: {result['error']}", file=sys.stderr, flush=True)
         return None
-    return result.get("audio")
+    return result.get("res")
+
+
+def stream_clip(tts, text, lang, deadline, clock, cancel):
+    """Float 16 kHz audio for one streamed piece; None when the request was cancelled, too little
+    time is left or the synth failed. The request's cancel stops a running synth; a deadline miss
+    only skips this piece (its own cancel event), so the answer goes on."""
+    if cancel.is_set():
+        return None
+    if deadline - clock() < MIN_TTS_SECS:
+        print("voice: tts skipped: deadline", file=sys.stderr, flush=True)
+        return None
+    res = _synth(tts, speech_text(text, lang), lang, deadline - clock() - 0.5, threading.Event(),
+                 stop=cancel)
+    if res is None:
+        return None
+    audio, rate = res
+    return resample_16k(audio, rate)  # trim_clip_pcm trims the lead and trail after the gain
+
+
+STREAM_TRIM_LEVEL = 300  # int16 units after the gain: |x| above this is speech (streamed clips)
+
+
+def trim_clip_pcm(pcm: bytes) -> bytes:
+    """Final s16le 16 kHz clip cut to its speech for the stream path, whatever the engine: a
+    10 ms window with a sample above STREAM_TRIM_LEVEL counts as speech; the first and last such
+    sample are found exactly, and TRIM_MARGIN is kept on each side. No speech: b""."""
+    x = np.frombuffer(pcm, "<i2")
+    mag = np.abs(x.astype(np.int32))
+    win = max(1, int(round(0.010 * TTS_RATE)))
+    n = -(-mag.size // win)
+    padded = np.zeros(n * win, dtype=np.int32)
+    padded[:mag.size] = mag
+    active = np.flatnonzero(padded.reshape(n, win).max(axis=1) > STREAM_TRIM_LEVEL)
+    if active.size == 0:
+        return b""
+    first_win, last_win = int(active[0]), int(active[-1])
+    head = np.flatnonzero(mag[first_win * win:(first_win + 1) * win] > STREAM_TRIM_LEVEL)
+    tail = np.flatnonzero(mag[last_win * win:(last_win + 1) * win] > STREAM_TRIM_LEVEL)
+    first = first_win * win + int(head[0])
+    last = last_win * win + int(tail[-1])
+    margin = int(round(TRIM_MARGIN * TTS_RATE))
+    return x[max(0, first - margin):min(mag.size, last + 1 + margin)].astype("<i2").tobytes()
+
+
+def gap_after(piece) -> float:
+    """Silence (s) that follows a streamed piece: its configured pause less the trim margin on
+    each side of a Supertonic clip, so the gap heard on the board matches the one-shot path."""
+    pause = PAUSE_SENTENCE if piece[-1:] in (".", "!", "?") else PAUSE_CLAUSE if piece[-1:] in (",", ";") else 0.0
+    return max(0.0, pause - 2 * TRIM_MARGIN)
 
 
 def load_model(langs):
@@ -1643,7 +1943,8 @@ def load_model(langs):
 
 def make_server(bind, token, model, detector=None, langs=None, debug_dir=None,
                 whisper_url=None, cpu_loader=None, answers=True, llm=None, tts=None,
-                memory=None, chat=ollama_chat, clock=time.monotonic) -> ThreadingHTTPServer:
+                memory=None, chat=ollama_chat, chat_stream=ollama_chat_stream,
+                clock=time.monotonic) -> ThreadingHTTPServer:
     """whisper_url set: GPU backend first; the CPU models (model/detector, or cpu_loader(langs)
     when model is None) are only used, and then loaded, on a GPU failure.
 
@@ -1782,6 +2083,8 @@ def make_server(bind, token, model, detector=None, langs=None, debug_dir=None,
             if not answer_lock.acquire(blocking=False):
                 self._send(503, {"error": "busy"})
                 return n
+            if "application/x-ndjson" in (self.headers.get("Accept") or "").lower():
+                return self._answer_stream(text.strip(), req.get("language"), ctx, n)
             reply = (500, {"error": "answer failed"})
             try:
                 t0 = time.monotonic()
@@ -1821,6 +2124,168 @@ def make_server(bind, token, model, detector=None, langs=None, debug_dir=None,
                 answer_lock.release()
                 self._send(*reply)
             return n
+
+        def _stream_start(self):
+            """200 NDJSON, chunked. Sent with the first spoken piece, so earlier errors stay JSON."""
+            self.send_response(200)
+            self.send_header("Content-Type", "application/x-ndjson")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.close_connection = True
+            self._status = 200
+
+        def _stream_line(self, obj):
+            line = (json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8")
+            self.wfile.write(b"%x\r\n" % len(line) + line + b"\r\n")
+            self.wfile.flush()
+
+        def _stream_end(self):
+            self.wfile.write(b"0\r\n\r\n")
+            self.wfile.flush()
+
+        def _answer_stream(self, text, language, ctx, n):
+            """/v1/answer with Accept: application/x-ndjson. Caller holds answer_lock; it is
+            released here before the final line. The LLM runs in a thread and hands over
+            pieces; each piece is synthesized and sent while the LLM keeps streaming."""
+            t0 = time.monotonic()
+            cancel = threading.Event()  # set on client disconnect or when the LLM goes silent
+            result = {}
+            pieces = queue.Queue()
+            held = [True]  # answer_lock is released exactly once, by release()
+
+            def release():
+                if held[0]:
+                    held[0] = False
+                    answer_lock.release()
+
+            started = False
+            loud = Loudness()
+            clips = 0
+            pad = 0.0  # silence owed before the next clip (pause after the previous piece)
+            finished = threading.Event()  # ends the disconnect watch
+            try:
+                deadline = clock() + ANSWER_DEADLINE
+                lang = resolve_language(text, language, memory)
+
+                def produce():
+                    end = ("error", RuntimeError("answer stopped"))  # if nothing else sets it
+                    try:
+                        for piece in answer_stream(llm, text, lang, ctx, memory, chat_stream,
+                                                   deadline, clock, result, cancel):
+                            pieces.put(("piece", piece))
+                        end = ("done", None)
+                    except Exception as e:
+                        end = ("error", e)
+                    finally:
+                        pieces.put(end)  # the consumer always gets an end
+
+                threading.Thread(target=produce, daemon=True, name="answer-llm").start()
+                threading.Thread(target=self._watch_disconnect, args=(cancel, finished),
+                                 daemon=True, name="answer-watch").start()
+                timed_out = False
+                while True:
+                    if cancel.is_set():  # client gone: leave now, so answer_lock frees at once
+                        print("voice: answer client disconnected", file=sys.stderr, flush=True)
+                        self._quiet_end(started)
+                        return n
+                    try:
+                        kind, val = pieces.get(timeout=0.2)
+                    except queue.Empty:
+                        if clock() < deadline + 1.0:  # the producer has until deadline + 1 s
+                            continue
+                        cancel.set()  # the producer did not report by the deadline
+                        timed_out = True
+                        kind, val = "error", LlmError("deadline")
+                    if kind != "piece":
+                        break
+                    if not started:
+                        self._stream_start()
+                        started = True
+                    audio = stream_clip(tts, val, lang, deadline, clock, cancel)
+                    pcm = trim_clip_pcm(loud.pcm(audio)) if audio is not None else b""
+                    if pcm:
+                        if clips and pad > 0:
+                            pcm = bytes(2 * round(pad * TTS_RATE)) + pcm
+                        pcm = pcm[: 2 * TTS_RATE * TTS_MAX_SECS]
+                        self._stream_line({"audio_b64": base64.b64encode(pcm).decode("ascii")})
+                        clips += 1
+                    pad = gap_after(val)
+                if cancel.is_set() and not timed_out:  # client gone during the last step: no result
+                    print("voice: answer client disconnected", file=sys.stderr, flush=True)
+                    self._quiet_end(started)
+                    return n
+                if kind == "error":
+                    err = "llm unavailable" if isinstance(val, LlmError) else "answer failed"
+                    print(f"voice: answer failed: {type(val).__name__}", file=sys.stderr, flush=True)
+                    if not started:  # nothing sent yet: a normal JSON error reply
+                        release()
+                        self._send(502 if err == "llm unavailable" else 500, {"error": err})
+                        return n
+                    self._stream_line({"error": err})
+                    self._stream_end()
+                    return n
+                memory.add(text, result["answer"], lang)
+                release()  # free before the final line: the client may ask again at once
+                if not started:
+                    self._stream_start()
+                self._stream_line({"answer": result["answer"], "language": lang,
+                                   "timer_seconds": result.get("timer")})
+                self._stream_end()
+                print(
+                    f"voice: answer language={lang} tools={','.join(result.get('used') or []) or '-'} "
+                    f"timer={'yes' if result.get('timer') else 'no'} clips={clips} "
+                    f"ms={int((time.monotonic() - t0) * 1000)}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                return n
+            except OSError:  # the client went away: stop the LLM and the synthesis
+                cancel.set()
+                print("voice: answer client disconnected", file=sys.stderr, flush=True)
+                return n
+            except Exception as e:
+                cancel.set()
+                print(f"voice: answer failed: {type(e).__name__}", file=sys.stderr, flush=True)
+                if not started:
+                    release()
+                    self._send(500, {"error": "answer failed"})
+                else:
+                    self._stream_line({"error": "answer failed"})
+                    self._stream_end()
+                return n
+            finally:
+                finished.set()
+                release()
+
+        def _quiet_end(self, started):
+            """The client is gone (or nothing is left to say): end a started chunked body, best effort."""
+            if started:
+                try:
+                    self._stream_end()
+                except OSError:
+                    pass
+
+        def _watch_disconnect(self, cancel, finished):
+            """Sets cancel when the client closes its end while an answer is made, so a synth in
+            progress stops too (writes only notice the close after the synth). Peeks only."""
+            sock = self.connection
+            while not cancel.is_set() and not finished.is_set():
+                try:
+                    ready, _, _ = select.select([sock], [], [], 0.2)
+                except (OSError, ValueError):
+                    return
+                if not ready:
+                    continue
+                try:
+                    data = sock.recv(1, socket.MSG_PEEK)
+                except OSError:
+                    data = b""
+                # EOF: the client has gone. A client that only half-closes (shutdown(SHUT_WR))
+                # looks the same and is cancelled too; the app never half-closes.
+                if not data:
+                    cancel.set()
+                return  # readable with data (not expected from this client): stop watching
 
         def _transcribe(self):
             data, n = self._read_body(MAX_BODY)
@@ -1900,7 +2365,7 @@ def main() -> int:
     if answers:
         print(f"deskhub-voice: answers ON: {llm['model']} at {llm['url']}", file=sys.stderr, flush=True)
         warm_llm(llm)
-        prewarm_timer_tts(tts, after=warm_tts(tts))
+        prewarm_timer_tts(tts, after=warm_tts(tts), busy=srv.answer_lock.locked)
     if debug_dir:
         print(f"deskhub-voice: debug saving ON: {debug_dir} (audio+text kept 24 h)",
               file=sys.stderr, flush=True)

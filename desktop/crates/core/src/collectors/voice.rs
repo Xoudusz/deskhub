@@ -24,10 +24,17 @@ const MAX_BODY: usize = 16 * 1024;
 const MAX_TEXT: usize = 400;
 /// The assistant's answer shown on the board.
 const MAX_ANSWER: usize = 380;
-const ANSWER_TIMEOUT: Duration = Duration::from_secs(45);
+/// The whole answer (a streamed one included).
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(60);
+/// A streamed answer with no bytes for this long is dead.
+const ANSWER_IDLE: Duration = Duration::from_secs(20);
 const MAX_ANSWER_BODY: usize = 1024 * 1024;
+/// One NDJSON line of a streamed answer (a spoken clip is at most ~640 KB in base64).
+const MAX_ANSWER_LINE: usize = 1024 * 1024;
 /// Spoken audio: 15 s of 16 kHz s16le.
 const MAX_SPK_PCM: usize = 480_000;
+/// Spoken audio per answer: 60 s of 16 kHz s16le. Later clips are not forwarded.
+const MAX_SPK_TOTAL: usize = 1_920_000;
 /// A voice_context older than this is not sent.
 const CONTEXT_MAX_AGE: Duration = Duration::from_secs(30);
 
@@ -143,15 +150,8 @@ async fn flow(out: &impl Sink, url: &str, token: &str, pcm: &[u8], context: Opti
     }
     log::debug!("voice: transcript of {} chars", text.chars().count());
     out.json(voice_msg("thinking", "text", &text));
-    match ask(url, token, &text, &language, context).await {
+    match ask(out, url, token, &text, &language, context).await {
         Ok(a) => {
-            if let Some(pcm) = a.pcm {
-                let mut frame = Vec::with_capacity(8 + pcm.len());
-                frame.extend_from_slice(b"SPK1");
-                frame.extend_from_slice(&((pcm.len() / 2) as u32).to_le_bytes());
-                frame.extend_from_slice(&pcm);
-                out.bin(frame);
-            }
             let mut m = voice_msg("answer", "text", &text);
             m["answer"] = json!(cap(a.answer.trim(), MAX_ANSWER));
             if let Some(t) = a.timer {
@@ -171,18 +171,52 @@ async fn flow(out: &impl Sink, url: &str, token: &str, pcm: &[u8], context: Opti
 struct Answer {
     answer: String,
     timer: Option<i64>,
-    /// s16le 16 kHz mono, even length, at most 15 s.
-    pcm: Option<Vec<u8>>,
 }
 
-/// POST /v1/answer. Bad or odd-sized audio is dropped: the answer text still counts.
-async fn ask(url: &str, token: &str, text: &str, language: &str, context: Option<Value>) -> Result<Answer> {
+/// Sends one clip to the board as an SPK1 frame.
+fn send_spk(out: &impl Sink, pcm: &[u8]) {
+    let mut frame = Vec::with_capacity(8 + pcm.len());
+    frame.extend_from_slice(b"SPK1");
+    frame.extend_from_slice(&((pcm.len() / 2) as u32).to_le_bytes());
+    frame.extend_from_slice(pcm);
+    out.bin(frame);
+}
+
+/// The audio of one clip to forward, given `sent` bytes already forwarded: None when it is
+/// empty or odd-sized, else cut to MAX_SPK_PCM and to what is left of MAX_SPK_TOTAL.
+fn clip_pcm(mut pcm: Vec<u8>, sent: usize) -> Option<Vec<u8>> {
+    if pcm.is_empty() || !pcm.len().is_multiple_of(2) {
+        return None;
+    }
+    pcm.truncate(MAX_SPK_PCM.min(MAX_SPK_TOTAL.saturating_sub(sent)));
+    (!pcm.is_empty()).then_some(pcm)
+}
+
+/// The answer and timer of a final reply object.
+fn answer_of(v: &Value) -> Result<Answer> {
+    let answer = v.get("answer").and_then(Value::as_str).context("the reply has no answer")?.to_string();
+    let timer = v.get("timer_seconds").and_then(Value::as_i64).filter(|t| *t > 0);
+    Ok(Answer { answer, timer })
+}
+
+/// POST /v1/answer. Audio is sent to the board as SPK1 frames before this returns. Bad or
+/// odd-sized audio is dropped: the answer text still counts.
+/// A reply with Content-Type application/x-ndjson is streamed: one line per clip, then the answer.
+async fn ask(
+    out: &impl Sink,
+    url: &str,
+    token: &str,
+    text: &str,
+    language: &str,
+    context: Option<Value>,
+) -> Result<Answer> {
     let client = reqwest::Client::builder().timeout(ANSWER_TIMEOUT).user_agent("deskhub").build()?;
     let body = serde_json::to_vec(&json!({"text": text, "language": language, "context": context}))?;
     let resp = client
         .post(format!("{url}/v1/answer"))
         .bearer_auth(token)
         .header("content-type", "application/json")
+        .header("accept", "application/x-ndjson")
         .body(body)
         .send()
         .await
@@ -200,20 +234,81 @@ async fn ask(url: &str, token: &str, text: &str, language: &str, context: Option
         503 => bail!("The assistant is busy"),
         s => bail!("The assistant answered {s}"),
     }
+    let streamed = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with("application/x-ndjson"));
+    if streamed {
+        return read_stream(out, resp).await;
+    }
     let body = crate::plex::read_limited(resp, MAX_ANSWER_BODY).await?;
     let v: Value = serde_json::from_slice(&body).context("the reply isn't JSON")?;
-    let answer = v.get("answer").and_then(Value::as_str).context("the reply has no answer")?.to_string();
-    let timer = v.get("timer_seconds").and_then(Value::as_i64).filter(|t| *t > 0);
-    let pcm = v
+    if let Some(pcm) = v
         .get("audio_b64")
         .and_then(Value::as_str)
         .and_then(|b| base64::engine::general_purpose::STANDARD.decode(b).ok())
-        .filter(|p| !p.is_empty() && p.len() % 2 == 0)
-        .map(|mut p| {
-            p.truncate(MAX_SPK_PCM);
-            p
-        });
-    Ok(Answer { answer, timer, pcm })
+        .and_then(|p| clip_pcm(p, 0))
+    {
+        send_spk(out, &pcm);
+    }
+    answer_of(&v)
+}
+
+/// Reads an NDJSON answer. Each audio line goes to the board as soon as it is read; the final
+/// line (answer, timer) ends it. An error line fails the answer; audio sent before it stays.
+async fn read_stream(out: &impl Sink, mut resp: reqwest::Response) -> Result<Answer> {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut sent = 0usize;
+    let mut last: Option<Value> = None;
+    'read: loop {
+        let chunk = match tokio::time::timeout(ANSWER_IDLE, resp.chunk()).await {
+            Err(_) => bail!("The assistant stopped responding"),
+            Ok(Err(e)) => return Err(crate::plex::send_err(e)),
+            Ok(Ok(None)) => break,
+            Ok(Ok(Some(c))) => c,
+        };
+        buf.extend_from_slice(&chunk);
+        while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            if pos > MAX_ANSWER_LINE {
+                bail!("The assistant's reply is too long");
+            }
+            let line: Vec<u8> = buf.drain(..=pos).collect();
+            if let Some(v) = handle_line(out, &line[..pos], &mut sent)? {
+                last = Some(v);
+                break 'read;
+            }
+        }
+        if buf.len() > MAX_ANSWER_LINE {
+            bail!("The assistant's reply is too long");
+        }
+    }
+    if last.is_none() && !buf.is_empty() {
+        last = handle_line(out, &buf, &mut sent)?;
+    }
+    answer_of(&last.context("the reply has no answer")?)
+}
+
+/// One NDJSON line. Returns the final reply object; forwards audio; fails on an error line.
+fn handle_line(out: &impl Sink, line: &[u8], sent: &mut usize) -> Result<Option<Value>> {
+    if line.iter().all(|b| b.is_ascii_whitespace()) {
+        return Ok(None);
+    }
+    let v: Value = serde_json::from_slice(line).context("the reply isn't JSON")?;
+    if let Some(e) = v.get("error").and_then(Value::as_str) {
+        log::info!("voice: assistant error line: {}", e.chars().take(40).collect::<String>());
+        bail!("{}", if e == "llm unavailable" { "The assistant is not available" } else { "The assistant failed" });
+    }
+    if let Some(pcm) = v
+        .get("audio_b64")
+        .and_then(Value::as_str)
+        .and_then(|b| base64::engine::general_purpose::STANDARD.decode(b).ok())
+        .and_then(|p| clip_pcm(p, *sent))
+    {
+        *sent += pcm.len();
+        send_spk(out, &pcm);
+    }
+    Ok(v.get("answer").is_some().then_some(v))
 }
 
 /// At most `max` bytes of `s`, cut on a char boundary.
@@ -544,6 +639,165 @@ mod tests {
         busy.store(true, Ordering::Release);
         drop(BusyGuard(busy.clone()));
         assert!(!busy.load(Ordering::Acquire));
+    }
+
+    /// One chunk of a streamed reply: a line to send, or a wait for the test's Notify
+    /// (3 s at most; the outcome is what fake_ndjson returns).
+    enum Step {
+        Line(String),
+        Wait(Arc<tokio::sync::Notify>),
+    }
+
+    /// Serves one chunked NDJSON reply, one chunk per step. Returns true when every Wait was
+    /// notified in time.
+    async fn fake_ndjson(steps: Vec<Step>) -> (String, tokio::task::JoinHandle<bool>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let h = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut req = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = s.read(&mut buf).await.unwrap();
+                req.extend_from_slice(&buf[..n]);
+                if let Some(p) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&req[..p]).to_lowercase();
+                    let len = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if req.len() >= p + 4 + len || n == 0 {
+                        break;
+                    }
+                } else if n == 0 {
+                    break;
+                }
+            }
+            s.write_all(
+                b"HTTP/1.1 200 OK\r\ncontent-type: application/x-ndjson\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            let mut all_in_time = true;
+            for step in steps {
+                match step {
+                    Step::Line(line) => {
+                        s.write_all(format!("{:x}\r\n", line.len()).as_bytes()).await.unwrap();
+                        s.write_all(line.as_bytes()).await.unwrap();
+                        s.write_all(b"\r\n").await.unwrap();
+                    }
+                    Step::Wait(n) => {
+                        all_in_time &= tokio::time::timeout(Duration::from_secs(3), n.notified()).await.is_ok();
+                    }
+                }
+            }
+            let _ = s.write_all(b"0\r\n\r\n").await;
+            all_in_time
+        });
+        (url, h)
+    }
+
+    /// Records like Rec, and wakes `notify` on every audio frame.
+    struct Signal {
+        rec: Rec,
+        notify: Arc<tokio::sync::Notify>,
+    }
+
+    impl Sink for Signal {
+        fn json(&self, msg: Value) {
+            self.rec.json(msg);
+        }
+        fn bin(&self, frame: Vec<u8>) {
+            self.rec.bin(frame);
+            self.notify.notify_one();
+        }
+    }
+
+    fn line(v: Value) -> String {
+        format!("{v}\n")
+    }
+
+    fn frame(pcm: &[u8]) -> Vec<u8> {
+        let mut f = b"SPK1".to_vec();
+        f.extend_from_slice(&((pcm.len() / 2) as u32).to_le_bytes());
+        f.extend_from_slice(pcm);
+        f
+    }
+
+    #[tokio::test]
+    async fn stream_forwards_audio_in_order_then_answer() {
+        let (url, _h) = fake_ndjson(vec![
+            Step::Line(line(json!({"audio_b64": b64(&[1, 0, 2, 0])}))),
+            Step::Line(line(json!({"audio_b64": b64(&[3, 0, 4, 0])}))),
+            Step::Line(line(json!({"answer": "Es ist drei Uhr.", "language": "de", "timer_seconds": 300}))),
+        ])
+        .await;
+        let rec = Rec::default();
+        let a = ask(&rec, &url, "tok", "Wie spaet ist es", "de", None).await.unwrap();
+        assert_eq!((a.answer.as_str(), a.timer), ("Es ist drei Uhr.", Some(300)));
+        let got = rec.take();
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].as_ref().unwrap_err(), &frame(&[1, 0, 2, 0]));
+        assert_eq!(got[1].as_ref().unwrap_err(), &frame(&[3, 0, 4, 0]));
+    }
+
+    #[tokio::test]
+    async fn stream_first_frame_reaches_board_before_final_line() {
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let (url, h) = fake_ndjson(vec![
+            Step::Line(line(json!({"audio_b64": b64(&[1, 0])}))),
+            Step::Wait(notify.clone()),
+            Step::Line(line(json!({"audio_b64": b64(&[2, 0])}))),
+            Step::Line(line(json!({"answer": "Hallo.", "language": "de", "timer_seconds": null}))),
+        ])
+        .await;
+        let sig = Signal { rec: Rec::default(), notify };
+        let a = ask(&sig, &url, "tok", "Hallo", "de", None).await.unwrap();
+        assert_eq!(a.answer, "Hallo.");
+        assert!(h.await.unwrap(), "the board got no audio before the final line");
+        assert_eq!(sig.rec.take().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn stream_error_line_fails_but_keeps_sent_audio() {
+        let (url, _h) = fake_ndjson(vec![
+            Step::Line(line(json!({"audio_b64": b64(&[1, 0])}))),
+            Step::Line(line(json!({"error": "llm unavailable"}))),
+        ])
+        .await;
+        let rec = Rec::default();
+        let err = ask(&rec, &url, "tok", "Hallo", "de", None).await.err().unwrap();
+        assert_eq!(format!("{err:#}"), "The assistant is not available");
+        assert_eq!(rec.take().len(), 1, "the clip already sent stays");
+    }
+
+    #[tokio::test]
+    async fn stream_caps_total_audio_at_sixty_seconds() {
+        let clip = vec![0u8; MAX_SPK_PCM];
+        let steps = (0..5).map(|_| Step::Line(line(json!({"audio_b64": b64(&clip)})))).collect();
+        let (url, _h) = fake_ndjson(steps).await;
+        let rec = Rec::default();
+        let _ = ask(&rec, &url, "tok", "Hallo", "de", None).await;
+        let got = rec.take();
+        assert_eq!(got.len(), 4, "60 s of audio, the fifth clip is not forwarded");
+        assert!(got.iter().all(|f| f.as_ref().unwrap_err().len() == 8 + MAX_SPK_PCM));
+    }
+
+    #[tokio::test]
+    async fn stream_line_over_one_mebibyte_fails() {
+        let (url, _h) = fake_ndjson(vec![Step::Line("a".repeat(MAX_ANSWER_LINE + 10))]).await;
+        let rec = Rec::default();
+        let err = ask(&rec, &url, "tok", "Hallo", "de", None).await.err().unwrap();
+        assert_eq!(format!("{err:#}"), "The assistant's reply is too long");
+    }
+
+    #[tokio::test]
+    async fn stream_without_final_line_has_no_answer() {
+        let (url, _h) = fake_ndjson(vec![Step::Line(line(json!({"audio_b64": b64(&[1, 0])})))]).await;
+        let rec = Rec::default();
+        let err = ask(&rec, &url, "tok", "Hallo", "de", None).await.err().unwrap();
+        assert_eq!(format!("{err:#}"), "the reply has no answer");
     }
 
     #[test]
