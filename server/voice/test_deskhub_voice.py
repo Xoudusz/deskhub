@@ -1725,7 +1725,8 @@ def test_tts_cache_evicts_oldest_past_max(tmp_path):
     assert voice.calls.count(f"Satz {dv.TTS_CACHE_MAX}.") == 1
 
 
-def test_timer_prewarm_fills_cache_with_speech_text(tmp_path):
+def test_timer_prewarm_fills_cache_with_speech_text(tmp_path, monkeypatch):
+    monkeypatch.setattr(dv, "PREWARM_GAP_SECS", 0)  # timing only: keeps the join below short
     voice = _CountingVoice()
     tts = dv.Tts(str(tmp_path), lambda path: voice, de_engine="piper")
     dv.prewarm_timer_tts(tts).join(5)
@@ -1774,10 +1775,38 @@ def test_cache_capped_by_bytes(tmp_path, monkeypatch):
     assert not tts.is_cached("Satz 0.", "de") and tts.is_cached("Satz 2.", "de")
 
 
+def test_live_synth_gets_voice_within_one_prewarm_item(tmp_path, monkeypatch):
+    import time
+
+    monkeypatch.setattr(dv, "PREWARM_TIMER_MINUTES", (1, 2, 3))  # 6 items, 0.2 s each
+    monkeypatch.setattr(dv, "PREWARM_GAP_SECS", 0)  # no gap: only the live count can yield
+    starts = []
+
+    class SlowVoice(_CountingVoice):
+        def synthesize(self, text):
+            starts.append((text, time.monotonic()))
+            time.sleep(0.2)
+            return super().synthesize(text)
+
+    voice = SlowVoice()
+    tts = dv.Tts(str(tmp_path), lambda path: voice, de_engine="piper")
+    thread = dv.prewarm_timer_tts(tts)
+    deadline = time.monotonic() + 5
+    while not voice.calls and time.monotonic() < deadline:
+        time.sleep(0.01)  # prewarm is running
+    t0 = time.monotonic()
+    tts.synthesize("Ein Live Satz für heute.", "de")
+    live_start = next(t for text, t in starts if text == "Ein Live Satz für heute.")
+    assert live_start - t0 < 0.35, "the live answer waited for more than one prewarm item"
+    thread.join(10)
+    assert not thread.is_alive()
+
+
 def test_prewarm_waits_for_busy_voice_without_blocking(tmp_path, monkeypatch):
     import time
 
     monkeypatch.setattr(dv, "PREWARM_RETRY_SECS", 0.01)
+    monkeypatch.setattr(dv, "PREWARM_GAP_SECS", 0)
     voice = _CountingVoice()
     tts = dv.Tts(str(tmp_path), lambda path: voice, de_engine="piper")
     tts.lock.acquire()  # a live answer holds the voice
@@ -1790,3 +1819,434 @@ def test_prewarm_waits_for_busy_voice_without_blocking(tmp_path, monkeypatch):
     thread.join(10)
     assert not thread.is_alive()
     assert len(voice.calls) == 2 * len(dv.PREWARM_TIMER_MINUTES)
+
+
+# --- streamed answers: POST /v1/answer with Accept: application/x-ndjson ---
+
+
+class FakeOllamaStream:
+    """Fake streaming /api/chat. Each POST pops one script (a list of items): a dict is written
+    as one NDJSON line (its message), a threading.Event is waited for (5 s at most; a timeout is
+    counted in gate_timeouts), "close" drops the connection without done. A script that runs out
+    ends with a done line. `finished` is set when the handler returns (also on a broken pipe)."""
+
+    def __init__(self, scripts, delay=0.0):
+        import time
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        self.scripts = list(scripts)
+        self.calls = []
+        self.lines_sent = 0
+        self.gate_timeouts = 0
+        self.finished = threading.Event()
+        fake = self
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def _line(self, model, message, done):
+                out = json.dumps({"model": model, "message": message, "done": done}) + "\n"
+                self.wfile.write(out.encode("utf-8"))
+                self.wfile.flush()
+                fake.lines_sent += 1
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                fake.calls.append({"path": self.path, **body})
+                script = fake.scripts.pop(0)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/x-ndjson")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.close_connection = True
+                try:
+                    for item in script:
+                        if isinstance(item, threading.Event):
+                            if not item.wait(5):
+                                fake.gate_timeouts += 1
+                            continue
+                        if item == "close":
+                            return
+                        if delay:
+                            time.sleep(delay)
+                        self._line(body["model"], item, False)
+                    self._line(body["model"], {"role": "assistant", "content": ""}, True)
+                except OSError:
+                    pass
+                finally:
+                    fake.finished.set()
+
+        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self.url = f"http://127.0.0.1:{self.srv.server_address[1]}"
+
+    def close(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+
+
+@pytest.fixture
+def stream_env():
+    made = []
+
+    def make(scripts, tts=None, delay=0.0, url=None, memory=None, chat_stream=None):
+        fo = FakeOllamaStream(scripts, delay)
+        llm = {"url": url or fo.url, "model": "qwen2.5:3b", "keep_alive": "30m"}
+        extra = {"chat_stream": chat_stream} if chat_stream is not None else {}
+        srv = dv.make_server(("127.0.0.1", 0), TOKEN, FakeModel(), llm=llm,
+                             tts=tts or FakeTts(), memory=memory, **extra)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        made.append((srv, fo))
+        return srv, fo
+
+    yield make
+    for srv, fo in made:
+        srv.shutdown()
+        srv.server_close()
+        fo.close()
+
+
+def stream_ask(srv, text, language="de", context=None, on_line=None):
+    """POST /v1/answer like the app. Returns (status, response headers, lines). A JSON reply
+    comes back as one line. on_line(obj) returning True closes the connection early."""
+    import http.client
+
+    conn = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=10)
+    body = json.dumps({"text": text, "language": language, "context": context}).encode()
+    conn.request("POST", "/v1/answer", body=body, headers={
+        "Authorization": "Bearer " + TOKEN, "Content-Type": "application/json",
+        "Accept": "application/x-ndjson"})
+    resp = conn.getresponse()
+    headers = dict(resp.getheaders())
+    lines = []
+    if headers.get("Content-Type") != "application/x-ndjson":
+        lines.append(json.loads(resp.read().decode("utf-8")))
+    else:
+        while True:
+            raw = resp.readline()
+            if not raw:
+                break
+            obj = json.loads(raw.decode("utf-8"))
+            lines.append(obj)
+            if on_line is not None and on_line(obj):
+                break
+    conn.close()
+    return resp.status, headers, lines
+
+
+NDJSON = "application/x-ndjson"
+KATZEN = "Erzähl mir etwas über Katzen bitte"
+
+
+def test_stream_timer_fast_path_no_llm(stream_env):
+    srv, fo = stream_env([])
+    status, headers, lines = stream_ask(srv, "Set a timer for two minutes", "en")
+    assert status == 200 and headers["Content-Type"] == NDJSON
+    assert headers["Transfer-Encoding"] == "chunked"
+    assert lines[-1] == {"answer": dv.timer_confirmation(120, "en"), "language": "en", "timer_seconds": 120}
+    assert len(lines) >= 2 and all(set(x) == {"audio_b64"} for x in lines[:-1])
+    assert fo.calls == []
+
+
+def test_stream_weather_fast_path_no_llm(stream_env):
+    srv, fo = stream_env([])
+    q = "Wie wird das Wetter heute?"
+    status, _h, lines = stream_ask(srv, q, "de", BOARD_CTX)
+    assert status == 200
+    assert lines[-1]["answer"] == dv.weather_answer(BOARD_CTX, "de", q)
+    assert lines[-1]["timer_seconds"] is None and fo.calls == []
+
+
+def test_stream_first_audio_sent_before_llm_finishes(stream_env):
+    import base64
+
+    gate = threading.Event()
+    script = [{"role": "assistant", "content": "Heute ist es sehr kalt, morgen wird es wärmer. "},
+              gate, {"role": "assistant", "content": "Bis bald dann."}]
+    srv, fo = stream_env([script])
+
+    def on_line(obj):
+        if "audio_b64" in obj:
+            gate.set()  # the LLM may go on only once the first clip arrived
+        return False
+
+    status, _h, lines = stream_ask(srv, KATZEN, on_line=on_line)
+    assert fo.gate_timeouts == 0, "first audio line came only after the LLM finished"
+    audio = [x for x in lines if "audio_b64" in x]
+    assert len(audio) == 3
+    assert lines[-1] == {"answer": "Heute ist es sehr kalt, morgen wird es wärmer. Bis bald dann.",
+                         "language": "de", "timer_seconds": None}
+    assert fo.calls[0]["stream"] is True and fo.calls[0]["tools"]
+    pcm = [base64.b64decode(x["audio_b64"]) for x in audio]
+    assert len(pcm[1]) > len(pcm[0])  # later clips carry the pause before them
+
+
+def test_stream_tool_call_round_two_without_tools(stream_env, monkeypatch):
+    monkeypatch.setattr(dv, "parse_timer", lambda *a, **k: None)  # LLM tool path
+    srv, fo = stream_env([
+        [{"role": "assistant", "content": "",
+          "tool_calls": [{"function": {"name": "start_timer", "arguments": {"seconds": 120}}}]}],
+        [{"role": "assistant", "content": "Timer for two minutes started."}],
+    ])
+    status, _h, lines = stream_ask(srv, "Set a timer for two minutes", "en")
+    assert status == 200
+    assert lines[-1] == {"answer": "Timer for two minutes started.", "language": "en", "timer_seconds": 120}
+    assert len([x for x in lines if "audio_b64" in x]) == 1
+    assert len(fo.calls) == 2 and "tools" not in fo.calls[1]
+    assert fo.calls[1]["messages"][-1]["role"] == "tool"
+
+
+def test_stream_error_line_after_audio_started(stream_env):
+    srv, fo = stream_env([[{"role": "assistant", "content": "Heute ist es sehr kalt, morgen wird es wärmer. "},
+                           "close"]])
+    status, headers, lines = stream_ask(srv, KATZEN)
+    assert status == 200 and headers["Content-Type"] == NDJSON
+    assert [set(x) for x in lines[:2]] == [{"audio_b64"}, {"audio_b64"}]
+    assert lines[2] == {"error": "llm unavailable"} and len(lines) == 3
+
+
+def test_stream_llm_down_before_text_is_plain_json_502(stream_env):
+    srv, fo = stream_env([], url=f"http://127.0.0.1:{free_port()}")
+    status, headers, lines = stream_ask(srv, KATZEN)
+    assert status == 502 and headers["Content-Type"] == "application/json; charset=utf-8"
+    assert lines == [{"error": "llm unavailable"}]
+
+
+def test_stream_client_disconnect_stops_llm_stream(stream_env):
+    script = [{"role": "assistant", "content": "Dies ist ein Satz mit vielen Wörtern. "}] * 300
+    srv, fo = stream_env([script], delay=0.02)
+    status, _h, lines = stream_ask(srv, KATZEN, on_line=lambda x: "audio_b64" in x)
+    assert len(lines) == 1
+    assert fo.finished.wait(5), "the Ollama stream kept running after the client left"
+    assert fo.lines_sent < 300
+
+
+def test_stream_setup_error_releases_answer_lock(stream_env, monkeypatch):
+    srv, fo = stream_env([])
+    real = dv.resolve_language
+
+    def broken(*a, **k):
+        raise RuntimeError("setup broke")
+
+    monkeypatch.setattr(dv, "resolve_language", broken)
+    status, _h, lines = stream_ask(srv, "Set a timer for two minutes", "en")
+    assert status == 500 and lines == [{"error": "answer failed"}]
+    monkeypatch.setattr(dv, "resolve_language", real)
+    status, _h, lines = stream_ask(srv, "Set a timer for two minutes", "en")
+    assert status == 200, "answer_lock stayed held after the setup error"
+
+
+class BlockingTts:
+    """Synth that waits until its cancel event is set (or 5 s) and records whether it was."""
+
+    def __init__(self):
+        self.started = threading.Event()
+        self.done = threading.Event()
+        self.saw = None
+
+    def synthesize(self, text, lang, lock_timeout=None, cancel=None):
+        self.started.set()
+        self.saw = cancel.wait(5)
+        self.done.set()
+        return np.zeros(1600, np.float32), 16000
+
+
+def test_stream_client_disconnect_cancels_running_synth(stream_env):
+    import http.client
+
+    tts = BlockingTts()
+    srv, fo = stream_env([[{"role": "assistant", "content": "Heute ist es sehr kalt, morgen wird es wärmer. "}]],
+                         tts=tts)
+    conn = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=10)
+    body = json.dumps({"text": KATZEN, "language": "de", "context": None}).encode()
+    conn.request("POST", "/v1/answer", body=body, headers={
+        "Authorization": "Bearer " + TOKEN, "Content-Type": "application/json",
+        "Accept": "application/x-ndjson"})
+    assert tts.started.wait(5), "synth never started"
+    conn.close()  # the client leaves while the synth is running
+    assert tts.done.wait(5), "synth was not cancelled"
+    assert tts.saw is True
+
+
+class StuckStream:
+    """Chat stream that produces nothing until released (the LLM went silent)."""
+
+    def __init__(self):
+        self.release = threading.Event()
+
+    def __call__(self, cfg, messages, **kw):
+        self.release.wait(10)
+        yield {"role": "assistant", "content": "Hallo."}
+
+
+def test_stream_silent_llm_ends_at_deadline_with_plain_error(stream_env, monkeypatch):
+    monkeypatch.setattr(dv, "ANSWER_DEADLINE", 2)  # round budget ~2 s; consumer waits deadline + 1 s
+    stuck = StuckStream()
+    srv, fo = stream_env([], chat_stream=stuck)
+    try:
+        status, headers, lines = stream_ask(srv, KATZEN)
+    finally:
+        stuck.release.set()
+    assert status == 502 and lines == [{"error": "llm unavailable"}]
+
+
+class Boom(BaseException):
+    pass
+
+
+def boom_stream(cfg, messages, **kw):
+    raise Boom()
+
+
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")  # the thread dies on purpose
+def test_stream_producer_end_sentinel_even_on_base_exception(stream_env):
+    srv, fo = stream_env([], chat_stream=boom_stream)
+    status, headers, lines = stream_ask(srv, KATZEN)
+    assert status == 500 and lines == [{"error": "answer failed"}]
+
+
+def test_stream_text_before_tool_call_is_spoken_and_kept(stream_env, monkeypatch):
+    monkeypatch.setattr(dv, "parse_timer", lambda *a, **k: None)  # LLM tool path
+    mem = dv.Memory()
+    tts = FakeTts()
+    srv, fo = stream_env([
+        [{"role": "assistant", "content": "Ich starte den Timer für zwei Minuten. "},
+         {"role": "assistant", "content": "",
+          "tool_calls": [{"function": {"name": "start_timer", "arguments": {"seconds": 120}}}]}],
+        [{"role": "assistant", "content": "Der Timer läuft jetzt."}],
+    ], tts=tts, memory=mem)
+    status, _h, lines = stream_ask(srv, "Set a timer for two minutes", "de")
+    assert status == 200
+    full = "Ich starte den Timer für zwei Minuten. Der Timer läuft jetzt."
+    assert lines[-1] == {"answer": full, "language": "de", "timer_seconds": 120}
+    assert len([x for x in lines if "audio_b64" in x]) == 2
+    assert [c[0].startswith("Ich starte") for c in tts.calls] == [True, False]
+    assert mem.history("de") == [("Set a timer for two minutes", full)]
+
+
+def test_stream_disconnect_frees_answer_lock_while_llm_is_stuck(stream_env):
+    release = threading.Event()
+
+    def stuck(cfg, messages, **kw):
+        yield {"role": "assistant", "content": "Heute ist es sehr kalt, morgen wird es wärmer. "}
+        release.wait(10)  # the LLM goes silent after the first sentence
+        yield {"role": "assistant", "content": "Bis bald dann."}
+
+    srv, fo = stream_env([], chat_stream=stuck)
+    try:
+        _status, _h, lines = stream_ask(srv, KATZEN, on_line=lambda x: "audio_b64" in x)
+        assert len(lines) == 1
+        assert srv.answer_lock.acquire(timeout=2), "answer_lock held while the LLM is stuck"
+        srv.answer_lock.release()
+    finally:
+        release.set()
+
+
+def test_stream_cancelled_end_sends_no_result_and_frees_lock(stream_env, monkeypatch):
+    proceed = threading.Event()
+
+    def cancelled(llm, text, lang, ctx, memory, chat_stream, deadline, clock, result, cancel):
+        yield "Heute ist es sehr kalt."
+        proceed.wait(5)
+        cancel.set()  # the client left after the piece: the answer ends without a result
+        return
+
+    def on_line(obj):
+        if "audio_b64" in obj:
+            proceed.set()
+        return False
+
+    monkeypatch.setattr(dv, "answer_stream", cancelled)
+    srv, fo = stream_env([])
+    status, _h, lines = stream_ask(srv, KATZEN, on_line=on_line)
+    assert status == 200
+    assert lines and all(set(x) == {"audio_b64"} for x in lines), "no error or answer line after cancel"
+    assert srv.answer_lock.acquire(timeout=2)
+    srv.answer_lock.release()
+
+
+class PiperLike:
+    """English voice stand-in: 0.3 s silence before and after a smooth 300 Hz tone (like Piper's
+    own lead and trail), 22050 Hz."""
+
+    def voice_key(self, lang):
+        return ("piper", "en_US-lessac-high")
+
+    def synthesize(self, text, lang, lock_timeout=None, cancel=None):
+        rate = 22050
+        n = int(0.5 * rate)
+        t = np.arange(n) / rate
+        tone = (0.1 * np.sin(np.pi * np.arange(n) / n) * np.sin(2 * np.pi * 300 * t)).astype(np.float32)
+        wav = np.concatenate([np.zeros(int(0.3 * rate), np.float32), tone,
+                              np.zeros(int(0.3 * rate), np.float32)])
+        return wav, rate
+
+
+def test_stream_piper_sentence_gap_is_pause_not_clip_silence(stream_env):
+    import base64
+
+    srv, fo = stream_env([[{"role": "assistant", "content": "Hello my dear friend. Good morning to you all."}]],
+                         tts=PiperLike())
+    status, _h, lines = stream_ask(srv, KATZEN, language="en")
+    audio = [np.frombuffer(base64.b64decode(x["audio_b64"]), "<i2") for x in lines if "audio_b64" in x]
+    assert len(audio) == 2
+    first, second = audio
+    last_speech = np.flatnonzero(np.abs(first) > 50)[-1]
+    first_speech = np.flatnonzero(np.abs(second) > 50)[0]
+    gap = (len(first) - 1 - last_speech) + first_speech  # samples of silence between the speech
+    assert abs(gap / 16000 - dv.PAUSE_SENTENCE) <= 0.03, gap / 16000
+
+
+class UnevenTts:
+    """Voice stand-in with uneven silence: 0.2 s lead, 0.05 s trail, a 440 Hz tone, 22050 Hz."""
+
+    def synthesize(self, text, lang, lock_timeout=None, cancel=None):
+        rate = 22050
+        tone = (0.3 * np.sin(2 * np.pi * 440 * np.arange(int(0.5 * rate)) / rate)).astype(np.float32)
+        wav = np.concatenate([np.zeros(int(0.2 * rate), np.float32), tone,
+                              np.zeros(int(0.05 * rate), np.float32)])
+        return wav, rate
+
+
+def test_stream_boundary_silence_matches_pause_for_any_clip_lead_and_trail(stream_env):
+    import base64
+
+    srv, fo = stream_env([[{"role": "assistant",
+                            "content": "Hello my dear friend. Good morning to you all, my friend."}]],
+                         tts=UnevenTts())
+    status, _h, lines = stream_ask(srv, KATZEN, language="en")
+    clips = [np.frombuffer(base64.b64decode(x["audio_b64"]), "<i2") for x in lines if "audio_b64" in x]
+    assert len(clips) == 3
+    gaps = []
+    for a, b in zip(clips, clips[1:]):
+        last = np.flatnonzero(np.abs(a.astype(np.int32)) > 300)[-1]
+        first = np.flatnonzero(np.abs(b.astype(np.int32)) > 300)[0]
+        gaps.append(((len(a) - 1 - last) + first) / 16000)
+    assert abs(gaps[0] - dv.PAUSE_SENTENCE) <= 0.03, gaps  # after "friend."
+    assert abs(gaps[1] - dv.PAUSE_CLAUSE) <= 0.03, gaps    # after "all,"
+
+
+def test_loudness_first_clip_sets_gain_later_clips_scaled_only_when_over():
+    loud = dv.Loudness()
+    assert loud.pcm(np.zeros(100, np.float32)) == b"" and loud.gain is None  # silence: no gain yet
+    first = np.full(1600, 0.2, np.float32)  # gain 0.5 / 0.2
+    p1 = np.frombuffer(loud.pcm(first), "<i2")
+    assert abs(int(p1.max()) - round(0.5 * 32767)) <= 1
+    quiet = np.full(1600, 0.1, np.float32)  # 0.25 after the gain: not raised to TTS_PEAK
+    p2 = np.frombuffer(loud.pcm(quiet), "<i2")
+    assert abs(int(p2.max()) - round(0.25 * 32767)) <= 1
+    hot = np.full(1600, 0.4, np.float32)  # 1.0 after the gain: scaled down to TTS_PEAK
+    p3 = np.frombuffer(loud.pcm(hot), "<i2")
+    assert abs(int(p3.max()) - round(0.5 * 32767)) <= 1
+
+
+def test_cutter_cuts_only_after_three_words_and_not_at_text_end():
+    c = dv._Cutter()
+    assert c.feed("Ja. ") == []  # one word before the cut: wait
+    assert c.feed("Heute ist es 12.") == []  # a cut at the end may be "12.5": wait
+    assert c.feed("5 Grad heute. ") == ["Ja. Heute ist es 12.5 Grad heute."]
+    assert c.flush() == []
+    c2 = dv._Cutter()
+    assert c2.feed("Ein Satz ohne Ende") == []
+    assert c2.flush() == ["Ein Satz ohne Ende"]
