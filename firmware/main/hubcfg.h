@@ -24,6 +24,8 @@ typedef struct {
     // the saved networks in wifi_store.h (this one is the first of them).
     // Wi-Fi and token are stored in NVS (not only compiled in): GitHub images will work.
     bool creds_in_nvs;
+    // Wake word listening (wake.c), the mic-off switch. NVS "h_wake", default on.
+    bool wake_on;
 } hub_cfg_t;
 
 // Once, after nvs_flash_init() and before anything reads the settings.
@@ -38,6 +40,9 @@ const char *hubcfg_variant(void);
 
 // "nvs", "seed" (compiled in only) or "none".
 const char *hubcfg_creds(void);
+
+// The wake word switch (wake.c): saved to NVS and kept in hubcfg().
+void hubcfg_set_wake(bool on);
 
 // Location from the app. Returns true when it differs and was saved to NVS; the caller then
 // restarts (the running settings are not changed). False when identical or invalid.

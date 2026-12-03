@@ -85,6 +85,7 @@ type Settings = {
     voice: boolean;              // voice input from the board mic button (collectors/voice.rs)
     voice_url: string;           // deskhub-voice service, e.g. http://192.168.1.10:8792 ("" = off); uses the server token
     voice_answers: boolean;      // the board speaks a short local-assistant answer (POST /v1/answer on the voice service, with the board's voice_context); default true. Off: only the transcript is shown
+    wake_word: boolean | null;   // the board's "Computer" wake word (always-on listening). null = never set. The board is the source of truth: its {"type":"wake","on","available"} message stores the value; the app sends {"type":"wake","on"} only when the user flips the switch
   };
   tiles: {                       // Shortcuts page, max 16; default = config.example.toml tiles
     label: string; icon: string; color: string;   // icon: a board icon name, color "#rrggbb"

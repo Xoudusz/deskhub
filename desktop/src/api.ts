@@ -35,7 +35,7 @@ export type Settings = {
   home: { header: boolean; grid: GridCell[]; presets: HomePreset[] };
   location: Location;
   appearance: { theme: "purple" | "blue" | "graphite" | "midnight" | "teal" | "rose" | "slate" | "sage"; board_theme: "same" | "classic" | "purple" | "blue" | "graphite" | "midnight" | "teal" | "rose" | "slate" | "sage" };
-  ai: { agent: "auto" | "claude" | "codex"; live_limits: boolean; alerts: boolean; idle_alert_seconds: number; remote_url: string; remote_open: string; voice: boolean; voice_url: string; voice_answers: boolean };
+  ai: { agent: "auto" | "claude" | "codex"; live_limits: boolean; alerts: boolean; idle_alert_seconds: number; remote_url: string; remote_open: string; voice: boolean; voice_url: string; voice_answers: boolean; wake_word: boolean | null };
   tiles: Tile[];
   games: { steam: boolean; presets: boolean; presets_disabled: string[]; custom: CustomGame[] };
   media_server: MediaServer;
@@ -72,6 +72,8 @@ export type Status = {
   creds?: string | null;
   /** What the board uses now (hello_ok). */
   location?: Location | null;
+  /** The board sent a wake message on this connection (firmware 0.20.0+). */
+  wake?: boolean;
 };
 
 /** Firmware card: newest GitHub release and whether this board can and should take it. */
@@ -215,7 +217,7 @@ const mock: Settings = {
     presets: [],
   },
   appearance: { theme: "midnight", board_theme: "same" },
-  ai: { agent: "auto", live_limits: false, alerts: true, idle_alert_seconds: 30, remote_url: "", remote_open: "", voice: false, voice_url: "", voice_answers: true },
+  ai: { agent: "auto", live_limits: false, alerts: true, idle_alert_seconds: 30, remote_url: "", remote_open: "", voice: false, voice_url: "", voice_answers: true, wake_word: null },
   tiles: [
     { label: "Mute mic", icon: "mic_off", color: TILE_COLORS.red, action: "mic", target: "", state: null },
     { label: "Vol +", icon: "volume_up", color: TILE_COLORS.slate, action: "volume", target: "up", state: null },
@@ -280,7 +282,7 @@ setTimeout(() => {
   if (TAURI) return;
   mockStatus = {
     state: "connected", host: mock.board.host, detail: "Connected", firmware: "0.1.0 (mock)",
-    since: Math.floor(Date.now() / 1000), variant: "p4rev1", creds: "nvs",
+    since: Math.floor(Date.now() / 1000), variant: "p4rev1", creds: "nvs", wake: true,
     location: { enabled: false, city: "Vienna", lat: "48.2082", lon: "16.3738", tz: "CET-1CEST,M3.5.0,M10.5.0/3", fahrenheit: false, h24: true },
   };
   subs.status.forEach(cb => cb(mockStatus));

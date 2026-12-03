@@ -6,8 +6,8 @@
 // play on the same task, a chunk at a time.
 //
 // Microphone: ES7210 ADC on the same I2C bus and I2S port (duplex, data in on GPIO11),
-// as in the BSP. It records for voice input (voice.c) and is powered only while a
-// recording runs: the input device is opened per recording and closed after it.
+// as in the BSP. It records for voice input (voice.c) and feeds the wake word (wake.c). It is
+// powered only while something wants it: a recording, or the wake word listener (see mic_task).
 #include <math.h>
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -48,15 +48,19 @@ static QueueHandle_t s_queue;
 static volatile int s_volume = 60;
 
 static esp_codec_dev_handle_t s_mic;   // NULL: no microphone
-static TaskHandle_t s_rec_task;
+static TaskHandle_t s_mic_task;
 static int16_t *s_rec_buf;             // REC_MAX samples in PSRAM, allocated on first use
 static volatile size_t s_rec_len;      // published by the release store of s_rec_done
-// Shared between the UI, the rec task and the audio task. s_rec_running and s_playing use
+// Shared between the UI, the mic task and the audio task. s_rec_running and s_playing use
 // sequentially consistent stores and loads: each side stores its own flag, then reads the
 // other's, so a sound and a recording never both see the I2S port free.
 static atomic_bool s_rec_running, s_rec_stop, s_rec_drop, s_rec_done;
+static atomic_bool s_rec_external;     // wake.c pushes the samples (audio_rec_push); the mic task stores nothing
 static atomic_bool s_playing;          // the audio task has the output device open (or is about to)
 static volatile int s_rec_level;
+static int s_peak_l, s_peak_r;         // mic task only, during a raw recording
+static volatile audio_mic_listener_t s_listener;   // wake.c: every mic chunk while set
+static atomic_bool s_mic_open;         // the mic task has the ES7210 open (set and cleared by the mic task)
 #define PLAY_WAIT_MS 200               // longest a recording waits for a sound to stop
 
 // Queue messages: a sound_t, or MSG_CLIP for the spoken answer.
@@ -152,6 +156,19 @@ static bool silence(int ms, int16_t *buf)
     return true;
 }
 
+// Waits until the mic task has closed the ES7210: it does so as soon as s_playing is set, so the
+// speaker never opens the duplex I2S port while a mic read is running. Bounded: false on timeout.
+#define MIC_CLOSE_WAIT_MS 300
+static bool wait_mic_closed(void)
+{
+    const TickType_t t0 = xTaskGetTickCount();
+    while (atomic_load(&s_mic_open)) {
+        if (xTaskGetTickCount() - t0 > pdMS_TO_TICKS(MIC_CLOSE_WAIT_MS)) return false;
+        vTaskDelay(1);
+    }
+    return true;
+}
+
 static void play(sound_t s)
 {
     if (s <= SOUND_OFF || s >= SOUND_COUNT || !TUNES[s].notes) return;
@@ -167,6 +184,11 @@ static void play(sound_t s)
     // same the other way round, so at most one of the two opens a device.
     atomic_store(&s_playing, true);
     if (atomic_load(&s_rec_running)) {
+        atomic_store(&s_playing, false);
+        return;
+    }
+    if (!wait_mic_closed()) {
+        ESP_LOGW(TAG, "mic still open: sound skipped");
         atomic_store(&s_playing, false);
         return;
     }
@@ -249,6 +271,12 @@ static void play_clip(void)
     // Same handshake with the recorder as play().
     atomic_store(&s_playing, true);
     if (atomic_load(&s_rec_running)) {
+        atomic_store(&s_playing, false);
+        clip_drop_all(gen);
+        return;
+    }
+    if (!wait_mic_closed()) {
+        ESP_LOGW(TAG, "mic still open: spoken answer dropped");
         atomic_store(&s_playing, false);
         clip_drop_all(gen);
         return;
@@ -345,18 +373,24 @@ static int level_from(uint64_t sq, int frames)
     return v < 0 ? 0 : v > 100 ? 100 : v;
 }
 
-static void record(void)
+// Ends the recording in progress. The samples are kept unless it failed or was dropped.
+static void rec_finish(bool failed)
 {
-    // A sound still playing sees s_rec_running and stops within one chunk; wait for it to
-    // close the output device before this task opens the input one on the same port.
-    const TickType_t t0 = xTaskGetTickCount();
-    while (atomic_load(&s_playing)) {
-        if (xTaskGetTickCount() - t0 > pdMS_TO_TICKS(PLAY_WAIT_MS)) {
-            ESP_LOGW(TAG, "speaker still busy: recording skipped");
-            return;
-        }
-        vTaskDelay(1);
-    }
+    const size_t n = s_rec_len;
+    // Length and peaks only: never the audio itself.
+    ESP_LOGI(TAG, "recorded %u samples (%u ms), peak L %d R %d%s%s", (unsigned)n, (unsigned)(n * 1000 / RATE),
+             s_peak_l, s_peak_r, failed ? ", failed" : "", atomic_load(&s_rec_drop) ? ", dropped" : "");
+    s_rec_level = 0;
+    // Release: s_rec_len and the samples are visible to whoever sees s_rec_done.
+    if (!failed && !atomic_load(&s_rec_drop) && n > 0) atomic_store_explicit(&s_rec_done, true, memory_order_release);
+    // After s_rec_done (seq_cst, so also a release): a reader that sees "not running"
+    // also sees "done". voice_poll() reads running first for that reason.
+    atomic_store(&s_rec_running, false);
+}
+
+// Opens the ES7210 and drops its power-up pop. False when it does not open.
+static bool mic_open(void)
+{
     // Same format as the speaker (both share the I2S clocks in duplex): 16 kHz, 16 bit, stereo.
     esp_codec_dev_sample_info_t fs = {
         .bits_per_sample = 16,
@@ -365,50 +399,103 @@ static void record(void)
         .sample_rate = RATE,
         .mclk_multiple = 256,
     };
-    if (esp_codec_dev_open(s_mic, &fs) != ESP_CODEC_DEV_OK) {
-        ESP_LOGW(TAG, "mic open failed");
-        return;
-    }
+    if (esp_codec_dev_open(s_mic, &fs) != ESP_CODEC_DEV_OK) return false;
     esp_codec_dev_set_in_gain(s_mic, MIC_GAIN_DB);
-    static int16_t chunk[REC_CHUNK * 2];   // internal RAM: DMA copies land here first
-    size_t n = 0;
-    int peak_l = 0, peak_r = 0;
-    bool failed = false;
-    // Read and drop the first MIC_SETTLE_MS: not stored, not metered.
-    for (int settle = RATE * MIC_SETTLE_MS / 1000; settle > 0 && !failed; ) {
-        int frames = settle < REC_CHUNK ? settle : REC_CHUNK;
-        if (esp_codec_dev_read(s_mic, chunk, frames * 2 * (int)sizeof(int16_t)) != ESP_CODEC_DEV_OK) failed = true;
-        settle -= frames;
-    }
-    while (!failed && !atomic_load(&s_rec_stop) && n < REC_MAX) {
-        int frames = REC_MAX - n < REC_CHUNK ? (int)(REC_MAX - n) : REC_CHUNK;
-        if (esp_codec_dev_read(s_mic, chunk, frames * 2 * (int)sizeof(int16_t)) != ESP_CODEC_DEV_OK) {
-            failed = true;
-            break;
+    // Read and drop the first MIC_SETTLE_MS: not stored, not metered, not passed on.
+    static int16_t settle[REC_CHUNK * 2];   // internal RAM: DMA copies land here first
+    for (int left = RATE * MIC_SETTLE_MS / 1000; left > 0; left -= REC_CHUNK) {
+        if (esp_codec_dev_read(s_mic, settle, sizeof(settle)) != ESP_CODEC_DEV_OK) {
+            esp_codec_dev_close(s_mic);
+            return false;
         }
-        uint64_t sq = downmix(chunk, s_rec_buf + n, frames, &peak_l, &peak_r);
-        n += frames;
-        s_rec_len = n;
-        s_rec_level = level_from(sq, frames);
     }
-    esp_codec_dev_close(s_mic);   // powers the ADC and the mics down
-    // Length and peaks only: never the audio itself.
-    ESP_LOGI(TAG, "recorded %u samples (%u ms), peak L %d R %d%s%s", (unsigned)n, (unsigned)(n * 1000 / RATE),
-             peak_l, peak_r, failed ? ", read failed" : "", atomic_load(&s_rec_drop) ? ", dropped" : "");
-    s_rec_level = 0;
-    // Release: s_rec_len and the samples are visible to whoever sees s_rec_done.
-    if (!failed && !atomic_load(&s_rec_drop) && n > 0) atomic_store_explicit(&s_rec_done, true, memory_order_release);
+    return true;
 }
 
-static void rec_task(void *arg)
+// Closes the ES7210 (powers the ADC and the mics down) and tells wait_mic_closed().
+static void mic_close_now(void)
+{
+    esp_codec_dev_close(s_mic);
+    atomic_store(&s_mic_open, false);
+}
+
+// The mic task owns the ES7210 while something wants it: a raw recording (stored here) or the
+// listener (wake.c, every chunk). It opens the device when wanted and closes it when not, so
+// the ADC is powered only while needed. While a sound plays, the listener is paused (the mic
+// closes); a raw recording waits for the sound to stop, as before.
+static void mic_task(void *arg)
 {
     (void)arg;
+    static int16_t chunk[REC_CHUNK * 2];   // internal RAM: DMA copies land here first
+    bool waiting = false;                  // a raw recording waits for a sound to stop
+    TickType_t wait_t0 = 0;
+    uint32_t listened = 0;
     for (;;) {
-        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-        record();
-        // After s_rec_done (seq_cst, so also a release): a reader that sees "not running"
-        // also sees "done". voice_poll() reads running first for that reason.
-        atomic_store(&s_rec_running, false);
+        const bool raw = atomic_load(&s_rec_running) && !atomic_load(&s_rec_external);
+        const audio_mic_listener_t listen = s_listener;
+        if (!raw && !listen) {
+            if (atomic_load(&s_mic_open)) mic_close_now();
+            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100));
+            continue;
+        }
+        if (atomic_load(&s_playing)) {
+            // The speaker is claimed: close the mic so play() may open the output (wait_mic_closed).
+            if (atomic_load(&s_mic_open)) mic_close_now();
+            // A raw recording waits for the sound to close the output device (it stops within
+            // one chunk once the recording started); give up after PLAY_WAIT_MS.
+            if (raw) {
+                if (!waiting) {
+                    waiting = true;
+                    wait_t0 = xTaskGetTickCount();
+                } else if (xTaskGetTickCount() - wait_t0 > pdMS_TO_TICKS(PLAY_WAIT_MS)) {
+                    ESP_LOGW(TAG, "speaker still busy: recording skipped");
+                    waiting = false;
+                    rec_finish(true);
+                }
+            }
+            vTaskDelay(1);
+            continue;
+        }
+        waiting = false;
+        if (!atomic_load(&s_mic_open)) {
+            // Flag first, then the open, then the check of s_playing: play() stores s_playing and
+            // then reads this flag (wait_mic_closed), so one of the two always sees the other.
+            atomic_store(&s_mic_open, true);
+            if (!mic_open()) {
+                atomic_store(&s_mic_open, false);
+                ESP_LOGW(TAG, "mic open failed");
+                if (raw) rec_finish(true);
+                vTaskDelay(pdMS_TO_TICKS(200));   // no tight retry loop
+                continue;
+            }
+            if (atomic_load(&s_playing)) {   // a sound claimed the speaker while the mic opened
+                mic_close_now();
+                continue;
+            }
+        }
+        if (esp_codec_dev_read(s_mic, chunk, sizeof(chunk)) != ESP_CODEC_DEV_OK) {
+            ESP_LOGW(TAG, "mic read failed");
+            mic_close_now();
+            if (raw) rec_finish(true);
+            continue;
+        }
+        if (listen) {
+            listen(chunk, REC_CHUNK);
+            // Once, after the wake word has run a while: the mic task's stack headroom.
+            if (++listened == 250) {
+                ESP_LOGI(TAG, "mic task stack: %u words free at its low point", (unsigned)uxTaskGetStackHighWaterMark(NULL));
+            }
+        }
+        if (!raw) continue;
+        if (atomic_load(&s_rec_stop) || s_rec_len >= REC_MAX) {
+            rec_finish(false);
+            continue;
+        }
+        const size_t n = s_rec_len;
+        const int frames = REC_MAX - n < REC_CHUNK ? (int)(REC_MAX - n) : REC_CHUNK;
+        const uint64_t sq = downmix(chunk, s_rec_buf + n, frames, &s_peak_l, &s_peak_r);
+        s_rec_len = n + frames;
+        s_rec_level = level_from(sq, frames);
     }
 }
 
@@ -445,7 +532,8 @@ static void mic_init(const audio_codec_data_if_t *data_if)
         return;
     }
     esp_codec_dev_close(mic);
-    if (xTaskCreate(rec_task, "rec", 4096, NULL, 3, &s_rec_task) != pdPASS) return;
+    // Core 0: lvgl owns core 1. The wake word feed (wake.c) runs in this task.
+    if (xTaskCreatePinnedToCore(mic_task, "mic", 8192, NULL, 3, &s_mic_task, 0) != pdPASS) return;
     s_mic = mic;
     ESP_LOGI(TAG, "microphone ready");
 }
@@ -455,9 +543,10 @@ bool audio_mic_available(void)
     return s_mic != NULL;
 }
 
-bool audio_rec_start(void)
+// Starts a recording: raw (the mic task stores the samples) or external (audio_rec_push).
+static bool rec_begin(bool external)
 {
-    if (!s_mic || atomic_load(&s_rec_running)) return false;
+    if (atomic_load(&s_rec_running)) return false;
     if (!s_rec_buf) {
         s_rec_buf = heap_caps_malloc(REC_MAX * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
         if (!s_rec_buf) {
@@ -467,18 +556,60 @@ bool audio_rec_start(void)
     }
     s_rec_len = 0;
     s_rec_level = 0;
+    s_peak_l = s_peak_r = 0;
     atomic_store(&s_rec_done, false);
     atomic_store(&s_rec_stop, false);
     atomic_store(&s_rec_drop, false);
+    atomic_store(&s_rec_external, external);
     // Running first, then drop queued sounds: a sound playing now stops at its next chunk,
-    // and the rec task waits for it to close the output device (record()). Never blocks here.
+    // and the mic task waits for it to close the output device. Never blocks here.
     atomic_store(&s_rec_running, true);
     xQueueReset(s_queue);
     // After the reset: a clip queued before it is freed here (not left "active" with its
     // message dropped), and audio_play_pcm() sees s_rec_running from now on.
     audio_stop_clip();   // no spoken answer into the recording
-    xTaskNotifyGive(s_rec_task);
+    if (s_mic_task) xTaskNotifyGive(s_mic_task);
     return true;
+}
+
+bool audio_rec_start(void)
+{
+    if (!s_mic) return false;
+    return rec_begin(false);
+}
+
+bool audio_rec_start_external(void)
+{
+    if (!s_mic) return false;
+    return rec_begin(true);
+}
+
+bool audio_rec_push(const int16_t *mono, size_t n)
+{
+    if (!atomic_load(&s_rec_running) || !atomic_load(&s_rec_external)) return false;
+    if (atomic_load(&s_rec_stop) || s_rec_len >= REC_MAX) {
+        rec_finish(false);
+        return false;
+    }
+    if (!mono || n == 0) return true;   // only checks for a stop
+    if (n > REC_MAX - s_rec_len) n = REC_MAX - s_rec_len;
+    int64_t sq = 0;
+    for (size_t i = 0; i < n; i++) sq += (int64_t)mono[i] * mono[i];
+    memcpy(s_rec_buf + s_rec_len, mono, n * sizeof(int16_t));
+    s_rec_len += n;
+    s_rec_level = level_from((uint64_t)sq, (int)n);
+    return true;
+}
+
+void audio_mic_set_listener(audio_mic_listener_t fn)
+{
+    s_listener = fn;
+    if (s_mic_task) xTaskNotifyGive(s_mic_task);
+}
+
+bool audio_output_busy(void)
+{
+    return atomic_load(&s_playing) || atomic_load(&s_clip_active);
 }
 
 void audio_rec_stop(void)

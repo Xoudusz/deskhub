@@ -79,3 +79,5 @@ static const hub_icon_t HUB_ICONS[] = {
 #define ICON_REFRESH          "\xEE\x97\x95" /* e5d5 */
 #define ICON_MIC              "\xEE\x80\xA9" /* e029 */
 #define ICON_STOP             "\xEE\x81\x87" /* e047 */
+#define ICON_HEARING          "\xEE\x80\xA3" /* e023: wake word on */
+#define ICON_MIC_OFF          "\xEE\x80\xAB" /* e02b: wake word off */

@@ -10,6 +10,7 @@
 #include "ota.h"
 #include "ui.h"
 #include "usb_setup.h"
+#include "wake.h"
 #include "weather.h"
 
 void app_main(void)
@@ -24,6 +25,7 @@ void app_main(void)
 
     ESP_ERROR_CHECK(board_init());
     audio_init();   // speaker codec on the touch's I2C bus (P4 board; no-op elsewhere)
+    wake_init();    // wake word "Computer" (P4 board; no-op elsewhere): needs audio and hubcfg
     // Wi-Fi first, so its internal-RAM buffers are allocated before the UI grows.
     net_start();
     ESP_ERROR_CHECK(display_start());

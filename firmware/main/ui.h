@@ -77,3 +77,5 @@ void ui_voice_result(hub_voice_state_t state, const char *text, const char *answ
 // The panel waits for an answer (VOICE_THINKING): a spoken one ("SPK1") is played only then.
 // Call with display_lock() held.
 bool ui_voice_thinking(void);
+// True while the AI page is the one on screen (the voice overlay shows elsewhere).
+bool ui_ai_page_shown(void);

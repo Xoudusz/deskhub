@@ -14,6 +14,7 @@ use deskhub_core::claude_install;
 use deskhub_core::firmware;
 use deskhub_core::http;
 use deskhub_core::secrets::{self, SecretStore};
+use deskhub_core::protocol::Incoming;
 use deskhub_core::session::{Service, ServiceHandle};
 use deskhub_core::settings::{find_config, import_config_file, Settings, State, Status};
 use deskhub_core::usb;
@@ -50,6 +51,29 @@ impl App {
         let _ = app.emit("settings", &next);
         Ok(next)
     }
+}
+
+/// The board changed its wake word (or reported it after connect): the board wins. Saved and
+/// shown in the app; not sent back to the board.
+fn apply_board_wake(app: &AppHandle, on: bool) {
+    let state = app.state::<App>();
+    // Read, change and write under the settings lock, so a save from the app in between
+    // is kept (only ai.wake_word changes).
+    let mut current = state.settings.lock().unwrap();
+    let mut next = current.clone();
+    if !next.set_wake_word(on) {
+        return;
+    }
+    if let Err(e) = save(&state.file, &secrets::for_file(state.store.as_ref(), &next)) {
+        log::warn!("wake word not saved: {e}");
+        return;
+    }
+    *current = next.clone();
+    drop(current);
+    if let Some(svc) = &state.service {
+        svc.set_board_wake(on);
+    }
+    let _ = app.emit("settings", &next);
 }
 
 fn save(file: &Path, s: &Settings) -> Result<(), String> {
@@ -541,11 +565,13 @@ pub fn run() {
                     variant: None,
                     creds: None,
                     location: None,
+                    wake: false,
                 };
                 (None, status)
             };
 
             let status_rx = service.as_ref().map(|svc| svc.status());
+            let incoming_rx = service.as_ref().map(|svc| svc.incoming());
             let mut sim_rx = service.as_ref().map(|svc| svc.sim_frames());
             app.manage(App {
                 settings: Mutex::new(settings),
@@ -554,6 +580,19 @@ pub fn run() {
                 service,
                 status: Mutex::new(status),
             });
+            // The board's wake word switch: what the board says is stored and shown live.
+            if let Some(mut rx) = incoming_rx {
+                let h = handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    loop {
+                        match rx.recv().await {
+                            Ok(Incoming::Wake { on, .. }) => apply_board_wake(&h, on),
+                            Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
+                });
+            }
             app.manage(updates::Updates::default());
             app.manage(plex::SignIn::default());
             app.manage(msgraph::SignIn::default());

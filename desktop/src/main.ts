@@ -911,6 +911,8 @@ let claudeLoading = false;
 
 function aiHtml(): string {
   const a = S.ai;
+// The switch needs a board that speaks the wake word (firmware 0.20.0+ sends a wake message).
+const wakeReady = st.state === "connected" && st.wake === true;
   if (!claude && !claudeLoading) {
     claudeLoading = true;
     api.claudeStatus()
@@ -950,6 +952,9 @@ function aiHtml(): string {
       "Empty = off. Plain HTTP: use it on your own network only"),
     row("Answer questions", tgl(`data-k="aiVoiceAnswers"`, a.voice_answers),
       "The board speaks a short answer from the local assistant on your server. Off: it only shows what you said."),
+    row("Wake word", tgl(`data-k="aiWake"`, a.wake_word !== false, !wakeReady),
+      'Say "Computer" to ask the board a question without tapping. Off turns the microphone off.'),
+    ...(wakeReady ? [] : [text(st.state === "connected" ? "Needs board firmware 0.20.0 or newer" : "Needs a connected board")]),
   ].join(""));
   const alerts = card("Alerts", "Shows on the board when Claude Code waits for you", [
     row("Waiting alerts", tgl(`data-k="aiAlerts"`, a.alerts)),
@@ -1526,6 +1531,9 @@ main.addEventListener("change", e => {
     case "aiVoiceAnswers":
       void save({ ai: { voice_answers: on } });
       return;
+    case "aiWake":
+      void save({ ai: { wake_word: on } });
+      return;
     case "aiRemoteUrl": {
       const v = t.value.trim().replace(/\/+$/, "");
       remoteNote = v && !/^https?:\/\/[^\s/]+$/.test(v) ? "Use an address like http://192.168.1.10:8791" : "";
@@ -1665,7 +1673,7 @@ async function boot() {
   await onStatus(s => {
     st = s;
     setDot();
-    if (section === "status") render(true);
+    if (section === "status" || section === "ai") render(true);
   });
   watchServer();
   await onGh(o => {

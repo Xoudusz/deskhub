@@ -8,3 +8,8 @@ CONFIG_CACHE_L2_CACHE_LINE_128B=y
 
 # Wi-Fi comes from the on-board ESP32-C6 over SDIO (esp_hosted + esp_wifi_remote).
 CONFIG_SLAVE_IDF_TARGET_ESP32C6=y
+
+# Wake word "Computer" (wake.c) and the voice activity model. The models are embedded in
+# the app and copied to a runtime "model" partition at boot (wake.c), not in partitions.csv.
+CONFIG_SR_WN_WN9_COMPUTER_TTS=y
+CONFIG_SR_VADN_VADNET1_MEDIUM=y

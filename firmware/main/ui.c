@@ -439,6 +439,11 @@ void ui_send_media(const char *cmd, int value)
 
 // ---- navigation ------------------------------------------------------------
 
+bool ui_ai_page_shown(void)
+{
+    return s_page == PAGE_CLAUDE;
+}
+
 void ui_show_page(int page)
 {
     // Internet is a view inside the Stats page, not a page of its own.
@@ -449,7 +454,8 @@ void ui_show_page(int page)
     }
     if (page < 0 || page >= PAGE_COUNT || page == s_page) return;
     if (!(g_pages_mask & (1u << page))) page = PAGE_HOME;  // turned off in config
-    if (s_page == PAGE_CLAUDE && page != PAGE_CLAUDE) voice_abort();   // no recording off the AI page
+    // No tap recording off the AI page. A wake-word recording goes on: its voice overlay shows there.
+    if (s_page == PAGE_CLAUDE && page != PAGE_CLAUDE && !voice_wake_session()) voice_abort();
     // Instant switch: hiding/showing redraws only the page area once.
     for (int i = 0; i < PAGE_COUNT; i++) {
         bool on = i == page;

@@ -13,7 +13,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 
 use crate::pages::{home_message, layout_message};
-use crate::protocol::{hello, parse_voice, Incoming};
+use crate::protocol::{hello, parse_voice, wake_message, Incoming};
 use crate::settings::{Location, Settings, State, Status};
 
 type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -134,6 +134,7 @@ impl ServiceHandle {
     /// New settings. Sent to the board right away if they changed the layout or home.
     pub fn update_settings(&self, settings: Settings) {
         let (layout, home) = (layout_message(&settings), home_message(&settings));
+        let wake = settings.ai.wake_word;
         let old = self.settings_tx.send_replace(settings);
         // The simulator gets the same layout/home the board would.
         if layout != layout_message(&old) {
@@ -142,6 +143,17 @@ impl ServiceHandle {
         if home != home_message(&old) {
             let _ = self.sim_tx.send(Out::Json(home));
         }
+        // The wake word flipped in the app: tell the board (resent on connect from now on).
+        if let Some(on) = wake {
+            if old.ai.wake_word != Some(on) {
+                self.send(wake_message(on));
+            }
+        }
+    }
+
+    /// The board changed its wake word: store it without sending it back to the board.
+    pub fn set_board_wake(&self, on: bool) {
+        self.settings_tx.send_modify(|s| s.ai.wake_word = Some(on));
     }
 
     /// For the simulator: every frame the board would get on connect, in the same order:
@@ -328,6 +340,7 @@ impl Task {
                         variant: None,
                         creds: None,
                         location: None,
+                        wake: false,
                     });
                 }
                 End::Lost { was_up } => {
@@ -410,6 +423,7 @@ impl Task {
             variant: info.variant,
             creds: info.creds,
             location: info.location,
+            wake: false,
         });
 
         // Everything the board keeps in RAM: resent after each connect.
@@ -450,7 +464,7 @@ impl Task {
         loop {
             tokio::select! {
                 incoming = stream.next() => match incoming {
-                    Some(Ok(Message::Text(text))) => forward(&text, &self.incoming_tx),
+                    Some(Ok(Message::Text(text))) => forward(&text, &self.incoming_tx, &self.status_tx),
                     Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return End::Lost { was_up: true },
                     Some(Ok(Message::Binary(frame))) => {
                         if let Some(msg) = parse_voice(&frame) {
@@ -578,10 +592,19 @@ async fn read_hello(ws: &mut Ws) -> Reply {
     Reply::Closed
 }
 
-fn forward(text: &str, tx: &broadcast::Sender<Incoming>) {
+fn forward(text: &str, tx: &broadcast::Sender<Incoming>, status: &watch::Sender<Status>) {
     match serde_json::from_str::<Value>(text) {
         Ok(v) => {
-            let _ = tx.send(Incoming::from_value(v));
+            let msg = Incoming::from_value(v);
+            if let Incoming::Wake { available, .. } = msg {
+                // The switch is usable only while the board says the wake word is available.
+                status.send_if_modified(|s| {
+                    let changed = s.wake != available;
+                    s.wake = available;
+                    changed
+                });
+            }
+            let _ = tx.send(msg);
         }
         Err(e) => log::warn!("bad message from board: {e}"),
     }
@@ -841,6 +864,67 @@ mod tests {
         assert_eq!(layout["brightness"], 50);
 
         // Home did not change, so the next message on the wire is the probe, not home.
+        svc.send(json!({"type": "probe"}));
+        assert_eq!(next_json(&mut ws).await, json!({"type": "probe"}));
+        svc.stop();
+    }
+
+    #[tokio::test]
+    async fn wake_word_flip_is_sent_and_connect_is_not_resent() {
+        let (listener, port) = bind().await;
+        let mut settings = settings_for(port, "secret");
+        settings.ai.wake_word = Some(false);
+        let svc = Service::start_with(settings.clone(), fast());
+        let mut ws = accept(&listener).await;
+        handshake(&mut ws, "secret").await;
+        assert_eq!(next_json(&mut ws).await["type"], "layout");
+        assert_eq!(next_json(&mut ws).await["type"], "home");
+        wait_state(&svc, State::Connected).await;
+
+        // The board is the source of truth: nothing about the wake word is resent on connect.
+        svc.send(json!({"type": "probe"}));
+        assert_eq!(next_json(&mut ws).await, json!({"type": "probe"}));
+
+        let mut next = settings.clone();
+        next.ai.wake_word = Some(true);
+        svc.update_settings(next);
+        assert_eq!(next_json(&mut ws).await, json!({"type": "wake", "on": true}));
+        svc.stop();
+    }
+
+    #[tokio::test]
+    async fn board_wake_is_stored_and_not_sent_back() {
+        let (listener, port) = bind().await;
+        let svc = Service::start_with(settings_for(port, "secret"), fast());
+        let mut rx = svc.incoming();
+        let mut ws = accept(&listener).await;
+        handshake(&mut ws, "secret").await;
+        assert_eq!(next_json(&mut ws).await["type"], "layout");
+        assert_eq!(next_json(&mut ws).await["type"], "home");
+        wait_state(&svc, State::Connected).await;
+        assert!(!svc.status().borrow().wake);
+
+        send_json(&mut ws, json!({"type": "wake", "on": false, "available": true})).await;
+        let got = timeout(WAIT, rx.recv()).await.expect("no incoming").unwrap();
+        assert_eq!(got, Incoming::Wake { on: false, available: true });
+        let mut st = svc.status();
+        timeout(WAIT, st.wait_for(|s| s.wake))
+            .await
+            .expect("no wake flag")
+            .unwrap();
+
+        // Not available: the switch is disabled again.
+        send_json(&mut ws, json!({"type": "wake", "on": false, "available": false})).await;
+        let got = timeout(WAIT, rx.recv()).await.expect("no incoming").unwrap();
+        assert_eq!(got, Incoming::Wake { on: false, available: false });
+        timeout(WAIT, st.wait_for(|s| !s.wake))
+            .await
+            .expect("wake flag stayed set")
+            .unwrap();
+
+        svc.set_board_wake(false);
+        assert_eq!(svc.settings().borrow().ai.wake_word, Some(false));
+        // Stored, not echoed: the next message on the wire is the probe.
         svc.send(json!({"type": "probe"}));
         assert_eq!(next_json(&mut ws).await, json!({"type": "probe"}));
         svc.stop();
