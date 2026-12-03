@@ -1941,18 +1941,60 @@ def load_model(langs):
     return model, detector
 
 
+# --- /v1/boardlog: the board's log lines (desktop app forwards them) ---
+
+BOARDLOG_MAX_BODY = 64 * 1024
+BOARDLOG_MAX_ROTATE = 5 * 1024 * 1024  # board.log moves to board.log.1 before it would pass this
+BOARDLOG_LINE_MAX = 1024  # characters per line
+BOARDLOG_CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def default_boardlog_dir() -> str:
+    """$DESKHUB_VOICE_STATE_DIR/boardlog (default /var/lib/deskhub-voice/boardlog)."""
+    state = os.environ.get("DESKHUB_VOICE_STATE_DIR", "").strip() or "/var/lib/deskhub-voice"
+    return os.path.join(state, "boardlog")
+
+
+_boardlog_lock = threading.Lock()
+
+
+def append_boardlog(dirpath, lines, received=None, max_bytes=BOARDLOG_MAX_ROTATE) -> None:
+    """Append lines to dirpath/board.log, each with the receive time (UTC, one stamp per
+    request). Control characters become spaces and lines are cut at BOARDLOG_LINE_MAX."""
+    os.makedirs(dirpath, exist_ok=True)
+    stamp = (received or datetime.now(timezone.utc)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    out = "".join(
+        f"{stamp} {BOARDLOG_CONTROL.sub(' ', line)[:BOARDLOG_LINE_MAX]}\n" for line in lines
+    ).encode("utf-8", errors="replace")  # lone surrogates from JSON become "?"
+    if not out:
+        return
+    path = os.path.join(dirpath, "board.log")
+    with _boardlog_lock:
+        try:
+            size = os.path.getsize(path)
+        except OSError:
+            size = 0
+        if size and size + len(out) > max_bytes:
+            os.replace(path, path + ".1")
+        with open(path, "ab") as f:
+            f.write(out)
+
+
 def make_server(bind, token, model, detector=None, langs=None, debug_dir=None,
                 whisper_url=None, cpu_loader=None, answers=True, llm=None, tts=None,
                 memory=None, chat=ollama_chat, chat_stream=ollama_chat_stream,
-                clock=time.monotonic) -> ThreadingHTTPServer:
+                clock=time.monotonic, boardlog_dir=None) -> ThreadingHTTPServer:
     """whisper_url set: GPU backend first; the CPU models (model/detector, or cpu_loader(langs)
     when model is None) are only used, and then loaded, on a GPU failure.
 
     answers: serve /v1/answer with the Ollama settings llm (default from env), tts (default
     Piper from env) and memory (default a fresh Memory, shared by all requests). Each answer
     must finish within ANSWER_DEADLINE seconds of clock().
+
+    boardlog_dir: where /v1/boardlog appends (default default_boardlog_dir()).
     """
     langs = langs or ["de"]
+    boardlog_dir = boardlog_dir or default_boardlog_dir()
     lock = threading.Lock()
     answer_lock = threading.Lock()
     llm = llm or llm_config()
@@ -2032,6 +2074,8 @@ def make_server(bind, token, model, detector=None, langs=None, debug_dir=None,
                 return self._transcribe()
             if self.path == "/v1/answer" and answers:
                 return self._answer()
+            if self.path == "/v1/boardlog":
+                return self._boardlog()
             self._send(404, {"error": "not found"}, close=True)
             return 0
 
@@ -2286,6 +2330,40 @@ def make_server(bind, token, model, detector=None, langs=None, debug_dir=None,
                 if not data:
                     cancel.set()
                 return  # readable with data (not expected from this client): stop watching
+
+        def _boardlog(self):
+            """POST {"lines": [str], "from": int}: appended to the board log. Lines are not
+            logged to the journal (only the request line and sizes, see _log)."""
+            data, n = self._read_body(BOARDLOG_MAX_BODY)
+            if data is None:
+                return n
+            try:
+                req = json.loads(data.decode("utf-8"))
+            except ValueError:
+                self._send(400, {"error": "bad json"})
+                return n
+            lines = req.get("lines") if isinstance(req, dict) else None
+            frm = req.get("from") if isinstance(req, dict) else None
+            if not isinstance(lines, list) or not all(isinstance(x, str) for x in lines):
+                self._send(400, {"error": "lines required"})
+                return n
+            if isinstance(frm, bool) or not isinstance(frm, int) or frm < 0:
+                self._send(400, {"error": "from required"})
+                return n
+            try:
+                append_boardlog(boardlog_dir, lines)
+            except ValueError:
+                self._send(400, {"error": "bad text"})
+                return n
+            except OSError as e:
+                print(f"voice: board log write failed: {type(e).__name__}",
+                      file=sys.stderr, flush=True)
+                self._send(500, {"error": "write failed"})
+                return n
+            self.send_response(204)
+            self.end_headers()
+            self._status = 204
+            return n
 
         def _transcribe(self):
             data, n = self._read_body(MAX_BODY)

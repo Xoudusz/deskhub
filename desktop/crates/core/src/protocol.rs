@@ -60,9 +60,21 @@ pub enum Incoming {
     VoiceContext(Value),
     /// The board's "Computer" wake word: its state, sent when the user flips it on the board
     /// and once after connect. `available` false: the board can't do it now (the switch stays off).
+    /// `reason` (only with available false): why, as the board words it.
     Wake {
         on: bool,
         available: bool,
+        reason: Option<String>,
+    },
+    /// Board log lines. `lines[0]` has sequence number `from`; `next` is the sequence number
+    /// the board gives the next line (it restarts at 0 after a reboot); `dropped` counts lines
+    /// the board lost before `from`. `boot` is a random id per board boot (None: older firmware).
+    Log {
+        from: u64,
+        next: u64,
+        dropped: u64,
+        boot: Option<u64>,
+        lines: Vec<String>,
     },
     Other(Value),
 }
@@ -113,7 +125,23 @@ fn parse(v: &Value) -> Option<Incoming> {
             on: v.get("on")?.as_bool()?,
             // Missing = not available (the switch stays disabled).
             available: v.get("available").and_then(Value::as_bool).unwrap_or(false),
+            reason: text(v, "reason"),
         },
+        "log" => {
+            let lines = v
+                .get("lines")?
+                .as_array()?
+                .iter()
+                .map(|l| l.as_str().map(str::to_string))
+                .collect::<Option<Vec<_>>>()?;
+            Incoming::Log {
+                from: v.get("from")?.as_u64()?,
+                next: v.get("next")?.as_u64()?,
+                dropped: v.get("dropped").and_then(Value::as_u64).unwrap_or(0),
+                boot: v.get("boot").and_then(Value::as_u64),
+                lines,
+            }
+        }
         _ => return None,
     })
 }
@@ -138,16 +166,46 @@ mod tests {
         assert_eq!(wake_message(false), json!({"type": "wake", "on": false}));
         assert_eq!(
             Incoming::from_value(json!({"type": "wake", "on": false, "available": true})),
-            Incoming::Wake { on: false, available: true }
+            Incoming::Wake { on: false, available: true, reason: None }
         );
         // Missing "available": not available.
         assert_eq!(
             Incoming::from_value(json!({"type": "wake", "on": true})),
-            Incoming::Wake { on: true, available: false }
+            Incoming::Wake { on: true, available: false, reason: None }
+        );
+        // The reason comes with available false.
+        assert_eq!(
+            Incoming::from_value(json!({"type": "wake", "on": false, "available": false, "reason": "mic init esp_err 0x103"})),
+            Incoming::Wake { on: false, available: false, reason: Some("mic init esp_err 0x103".into()) }
         );
         // Wrong or missing field: not a wake message.
         let bad = json!({"type": "wake", "on": "yes"});
         assert_eq!(Incoming::from_value(bad.clone()), Incoming::Other(bad));
+    }
+
+    #[test]
+    fn log_batch() {
+        assert_eq!(
+            parse_str(r#"{"type":"log","from":12,"next":14,"lines":["a","b"]}"#),
+            Incoming::Log { from: 12, next: 14, dropped: 0, boot: None, lines: vec!["a".into(), "b".into()] }
+        );
+        assert_eq!(
+            parse_str(r#"{"type":"log","from":0,"next":0,"dropped":3,"lines":[]}"#),
+            Incoming::Log { from: 0, next: 0, dropped: 3, boot: None, lines: vec![] }
+        );
+        assert_eq!(
+            parse_str(r#"{"type":"log","boot":4242,"from":0,"next":1,"lines":["a"]}"#),
+            Incoming::Log { from: 0, next: 1, dropped: 0, boot: Some(4242), lines: vec!["a".into()] }
+        );
+        // A non-string line or a missing sequence number: not a log message.
+        assert!(matches!(
+            parse_str(r#"{"type":"log","from":1,"next":2,"lines":["a",5]}"#),
+            Incoming::Other(_)
+        ));
+        assert!(matches!(
+            parse_str(r#"{"type":"log","next":2,"lines":[]}"#),
+            Incoming::Other(_)
+        ));
     }
 
     #[test]

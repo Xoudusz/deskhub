@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+mod board_log;
 mod github;
 mod msgraph;
 mod plex;
@@ -566,6 +567,8 @@ pub fn run() {
                     creds: None,
                     location: None,
                     wake: false,
+                    wake_known: false,
+                    wake_reason: None,
                 };
                 (None, status)
             };
@@ -580,13 +583,17 @@ pub fn run() {
                 service,
                 status: Mutex::new(status),
             });
+            let board_log_dir = app.path().app_data_dir().unwrap_or_default();
+            app.manage(board_log::BoardLogState::open(&board_log_dir));
             // The board's wake word switch: what the board says is stored and shown live.
+            // Board log lines go to the board log (board_log.rs).
             if let Some(mut rx) = incoming_rx {
                 let h = handle.clone();
                 tauri::async_runtime::spawn(async move {
                     loop {
                         match rx.recv().await {
                             Ok(Incoming::Wake { on, .. }) => apply_board_wake(&h, on),
+                            Ok(msg @ Incoming::Log { .. }) => board_log::on_incoming(&h, &msg),
                             Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                             Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                         }
@@ -688,6 +695,8 @@ pub fn run() {
             get_settings,
             set_settings,
             get_status,
+            board_log::board_log_tail,
+            board_log::board_log_open_dir,
             board_screenshot,
             board_tap,
             sound_test,

@@ -341,6 +341,8 @@ impl Task {
                         creds: None,
                         location: None,
                         wake: false,
+                        wake_known: false,
+                        wake_reason: None,
                     });
                 }
                 End::Lost { was_up } => {
@@ -424,6 +426,8 @@ impl Task {
             creds: info.creds,
             location: info.location,
             wake: false,
+            wake_known: false,
+            wake_reason: None,
         });
 
         // Everything the board keeps in RAM: resent after each connect.
@@ -596,12 +600,15 @@ fn forward(text: &str, tx: &broadcast::Sender<Incoming>, status: &watch::Sender<
     match serde_json::from_str::<Value>(text) {
         Ok(v) => {
             let msg = Incoming::from_value(v);
-            if let Incoming::Wake { available, .. } = msg {
+            if let Incoming::Wake { available, reason, .. } = &msg {
                 // The switch is usable only while the board says the wake word is available.
+                let (available, reason) = (*available, reason.clone());
                 status.send_if_modified(|s| {
-                    let changed = s.wake != available;
+                    let before = (s.wake, s.wake_known, s.wake_reason.clone());
                     s.wake = available;
-                    changed
+                    s.wake_known = true;
+                    s.wake_reason = if available { None } else { reason };
+                    before != (s.wake, s.wake_known, s.wake_reason.clone())
                 });
             }
             let _ = tx.send(msg);
@@ -906,21 +913,24 @@ mod tests {
 
         send_json(&mut ws, json!({"type": "wake", "on": false, "available": true})).await;
         let got = timeout(WAIT, rx.recv()).await.expect("no incoming").unwrap();
-        assert_eq!(got, Incoming::Wake { on: false, available: true });
+        assert_eq!(got, Incoming::Wake { on: false, available: true, reason: None });
         let mut st = svc.status();
         timeout(WAIT, st.wait_for(|s| s.wake))
             .await
             .expect("no wake flag")
             .unwrap();
+        assert!(st.borrow().wake_known);
+        assert_eq!(st.borrow().wake_reason, None);
 
         // Not available: the switch is disabled again.
-        send_json(&mut ws, json!({"type": "wake", "on": false, "available": false})).await;
+        send_json(&mut ws, json!({"type": "wake", "on": false, "available": false, "reason": "no mic"})).await;
         let got = timeout(WAIT, rx.recv()).await.expect("no incoming").unwrap();
-        assert_eq!(got, Incoming::Wake { on: false, available: false });
+        assert_eq!(got, Incoming::Wake { on: false, available: false, reason: Some("no mic".into()) });
         timeout(WAIT, st.wait_for(|s| !s.wake))
             .await
             .expect("wake flag stayed set")
             .unwrap();
+        assert_eq!(st.borrow().wake_reason.as_deref(), Some("no mic"));
 
         svc.set_board_wake(false);
         assert_eq!(svc.settings().borrow().ai.wake_word, Some(false));

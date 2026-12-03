@@ -1,6 +1,7 @@
 //! Desk Hub service core: board protocol, WebSocket session, settings and HTTP helpers.
 //! No Tauri or GUI dependency.
 
+pub mod boardlog;
 pub mod claude_install;
 pub mod collectors;
 pub mod firmware;

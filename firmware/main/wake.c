@@ -6,6 +6,7 @@
 // task makes the control calls and ends recordings; other tasks only set flags and notify it.
 #include "wake.h"
 
+#include <stdarg.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -28,6 +29,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "cJSON.h"
 #include "hub_server.h"
 #include "hubcfg.h"
 #include "model_path.h"
@@ -87,6 +89,30 @@ static TickType_t s_quiet_since;           // last tick the wake word was held b
 static bool s_speech;                      // speech seen in this recording
 static bool s_stopping;                    // the recording was asked to end; the next push reports it
 static const char *s_end_why;
+static char s_reason[96];                 // why the wake word is off (wake_announce); empty while it works
+static portMUX_TYPE s_reason_mux = portMUX_INITIALIZER_UNLOCKED;   // s_reason: set at init, read by wake_announce
+
+// Sets s_reason (printf format). The formatting is done first; only the copy is under the lock.
+static void reason_fmt(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void reason_fmt(const char *fmt, ...)
+{
+    char tmp[sizeof(s_reason)];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(tmp, sizeof(tmp), fmt, ap);
+    va_end(ap);
+    portENTER_CRITICAL(&s_reason_mux);
+    memcpy(s_reason, tmp, sizeof(tmp));
+    portEXIT_CRITICAL(&s_reason_mux);
+}
+
+// Copies s_reason out under the lock.
+static void reason_copy(char *out, size_t n)
+{
+    portENTER_CRITICAL(&s_reason_mux);
+    strlcpy(out, s_reason, n);
+    portEXIT_CRITICAL(&s_reason_mux);
+}
 
 static uint32_t ms_since(TickType_t t)
 {
@@ -116,18 +142,22 @@ static srmodel_list_t *install_models(void)
     const int64_t t0 = esp_timer_get_time();
     const size_t size = (size_t)(_binary_srmodels_bin_end - _binary_srmodels_bin_start);
     if (size == 0 || size > MODEL_PART_MAX) {
+        reason_fmt("model size %u", (unsigned)size);
         ESP_LOGE(TAG, "speech models: %u bytes in the app, expected 1 to %u", (unsigned)size, (unsigned)MODEL_PART_MAX);
         return NULL;
     }
     const size_t part_size = (size + 0xFFFF) & ~(size_t)0xFFFF;
     const esp_partition_t *part = NULL;
-    if (esp_partition_register_external(NULL, MODEL_PART_OFF, part_size, MODEL_LABEL, ESP_PARTITION_TYPE_DATA,
-                                        ESP_PARTITION_SUBTYPE_DATA_UNDEFINED, &part) != ESP_OK || !part) {
-        ESP_LOGE(TAG, "speech models: model partition not registered");
+    const esp_err_t reg = esp_partition_register_external(NULL, MODEL_PART_OFF, part_size, MODEL_LABEL,
+                                                          ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_UNDEFINED, &part);
+    if (reg != ESP_OK || !part) {
+        reason_fmt("register_external: %s", reg != ESP_OK ? esp_err_to_name(reg) : "no partition");
+        ESP_LOGE(TAG, "speech models: model partition not registered: %s", s_reason);
         return NULL;
     }
     uint8_t *buf = heap_caps_malloc(MODEL_PIECE, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!buf) {
+        reason_fmt("no memory for compare");
         ESP_LOGE(TAG, "speech models: no memory to compare");
         return NULL;
     }
@@ -141,11 +171,13 @@ static srmodel_list_t *install_models(void)
             err = esp_partition_write(part, off, _binary_srmodels_bin_start + off, len);
         }
         if (err != ESP_OK) {
+            reason_fmt("erase/write: %s", esp_err_to_name(err));
             ESP_LOGE(TAG, "speech models: writing failed: %s", esp_err_to_name(err));
             free(buf);
             return NULL;
         }
         if (!models_match(part, size, buf)) {
+            reason_fmt("read-back differs");
             ESP_LOGE(TAG, "speech models: read-back differs from the app image: wake word off until next boot");
             free(buf);
             return NULL;
@@ -154,7 +186,17 @@ static srmodel_list_t *install_models(void)
     }
     free(buf);
     ESP_LOGI(TAG, "speech models: %u ms", (unsigned)((esp_timer_get_time() - t0) / 1000));
-    return esp_srmodel_init(MODEL_LABEL);
+    srmodel_list_t *list = esp_srmodel_init(MODEL_LABEL);
+    if (!list || list->num <= 0) {
+        reason_fmt("esp_srmodel_init: no models");
+        ESP_LOGE(TAG, "speech models: %s", s_reason);
+        return NULL;
+    }
+    ESP_LOGI(TAG, "speech models: esp_srmodel_init found %d", list->num);
+    for (int i = 0; i < list->num; i++) {
+        ESP_LOGI(TAG, "speech model %d: %s", i, list->model_name ? list->model_name[i] : "?");
+    }
+    return list;
 }
 
 // Builds the AFE (two mics, wake word and VAD, no echo cancelling: there is no reference
@@ -164,11 +206,15 @@ static bool afe_start(srmodel_list_t *models)
     char *wn = esp_srmodel_filter(models, ESP_WN_PREFIX, NULL);
     char *vad = esp_srmodel_filter(models, ESP_VADN_PREFIX, NULL);
     if (!wn || !vad) {
-        ESP_LOGE(TAG, "speech models: wake word %s, VAD %s", wn ? "found" : "missing", vad ? "found" : "missing");
+        reason_fmt("models: wake word %s, VAD %s", wn ? "found" : "missing", vad ? "found" : "missing");
+        ESP_LOGE(TAG, "speech models: %s", s_reason);
         return false;
     }
     afe_config_t *cfg = afe_config_init("MM", models, AFE_TYPE_SR, AFE_MODE_LOW_COST);
-    if (!cfg) return false;
+    if (!cfg) {
+        reason_fmt("afe config failed");
+        return false;
+    }
     cfg->memory_alloc_mode = AFE_MEMORY_ALLOC_MORE_PSRAM;
     cfg->aec_init = false;
     cfg->vad_init = true;
@@ -180,9 +226,13 @@ static bool afe_start(srmodel_list_t *models)
     s_afe = esp_afe_handle_from_config(cfg);
     s_afe_data = s_afe ? s_afe->create_from_config(cfg) : NULL;
     afe_config_free(cfg);
-    if (!s_afe_data) return false;
+    if (!s_afe_data) {
+        reason_fmt("afe create failed");
+        return false;
+    }
     s_feed_n = s_afe->get_feed_chunksize(s_afe_data);
     if (s_feed_n <= 0 || s_feed_n > FEED_MAX) {
+        reason_fmt("feed chunk %d unsupported", s_feed_n);
         ESP_LOGE(TAG, "AFE feed chunk %d samples: not supported", s_feed_n);
         return false;
     }
@@ -446,10 +496,12 @@ static void apply(bool on)
 void wake_init(void)
 {
     if (!audio_mic_available()) {
+        reason_fmt("no microphone");
         ESP_LOGI(TAG, "no microphone: wake word off");
         return;
     }
     s_afe_mx = xSemaphoreCreateMutex();
+    if (!s_afe_mx) reason_fmt("no semaphore");
     srmodel_list_t *models = s_afe_mx ? install_models() : NULL;
     if (!models || !afe_start(models)) {
         ESP_LOGE(TAG, "wake word off: the speech models did not start");
@@ -457,6 +509,7 @@ void wake_init(void)
     }
     // Core 0: lvgl owns core 1.
     if (xTaskCreatePinnedToCore(fetch_task, "wake", 8192, NULL, 4, &s_fetch_task, 0) != pdPASS) {
+        reason_fmt("task create failed");
         ESP_LOGE(TAG, "wake word off: no task");
         return;
     }
@@ -484,8 +537,19 @@ bool wake_enabled(void)
 
 void wake_announce(void)
 {
-    char msg[80];
-    snprintf(msg, sizeof(msg), "{\"type\":\"wake\",\"on\":%s,\"available\":%s}", s_on ? "true" : "false",
-             s_ready ? "true" : "false");
-    hub_server_send(msg);
+    char reason[sizeof(s_reason)];
+    reason_copy(reason, sizeof(reason));
+    cJSON *m = cJSON_CreateObject();
+    if (!m) return;
+    cJSON_AddStringToObject(m, "type", "wake");
+    cJSON_AddBoolToObject(m, "on", s_on);
+    cJSON_AddBoolToObject(m, "available", s_ready);
+    if (!s_ready && reason[0]) cJSON_AddStringToObject(m, "reason", reason);
+    char *text = cJSON_PrintUnformatted(m);
+    cJSON_Delete(m);
+    if (text) {
+        hub_server_send(text);   // queued after hello_ok (hub_server.c on_text): same frame queue, in order
+        cJSON_free(text);
+    }
+    ESP_LOGI(TAG, "wake announce sent: on=%d available=%d", s_on ? 1 : 0, s_ready ? 1 : 0);
 }

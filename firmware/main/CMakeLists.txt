@@ -10,7 +10,7 @@ else()
 endif()
 
 idf_component_register(
-    SRCS "main.c" "${board_src}" "hubcfg.c" "wifi_store.c" "display.c" "net.c" "hub_server.c" "hub_dispatch.c" "weather.c" "weather_data.c"
+    SRCS "main.c" "logbuf.c" "${board_src}" "hubcfg.c" "wifi_store.c" "display.c" "net.c" "hub_server.c" "hub_dispatch.c" "weather.c" "weather_data.c"
          "ui.c" "ui_home.c" "ui_stats.c" "ui_media.c" "ui_calendar.c" "ui_weather.c" "ui_shortcuts.c" "ui_claude.c" "ui_printer.c" "ui_alert.c" "ui_timer.c" "ui_games.c" "ui_net.c" "ui_github.c" "ui_saver.c" "ui_update.c" "ui_wifi.c" "ui_pair.c" "ota.c" "pair.c" "usb_setup.c" "logos.c" "lv_mem_psram.c" "sounds.c" "voice.c"
     INCLUDE_DIRS "."
     EMBED_FILES "fonts/MaterialIcons-Regular.ttf" "fonts/Inter-Medium.ttf" "fonts/Inter-SemiBold.ttf"

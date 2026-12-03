@@ -913,6 +913,10 @@ function aiHtml(): string {
   const a = S.ai;
 // The switch needs a board that speaks the wake word (firmware 0.20.0+ sends a wake message).
 const wakeReady = st.state === "connected" && st.wake === true;
+const wakeNote = st.state !== "connected" ? "Needs a connected board"
+  : !st.wake_known ? "Needs board firmware 0.20.0 or newer"
+  : !st.wake ? `Not available on the board: ${st.wake_reason || "unknown"}`
+  : "";
   if (!claude && !claudeLoading) {
     claudeLoading = true;
     api.claudeStatus()
@@ -954,7 +958,7 @@ const wakeReady = st.state === "connected" && st.wake === true;
       "The board speaks a short answer from the local assistant on your server. Off: it only shows what you said."),
     row("Wake word", tgl(`data-k="aiWake"`, a.wake_word !== false, !wakeReady),
       'Say "Computer" to ask the board a question without tapping. Off turns the microphone off.'),
-    ...(wakeReady ? [] : [text(st.state === "connected" ? "Needs board firmware 0.20.0 or newer" : "Needs a connected board")]),
+    ...(wakeNote ? [text(wakeNote)] : []),
   ].join(""));
   const alerts = card("Alerts", "Shows on the board when Claude Code waits for you", [
     row("Waiting alerts", tgl(`data-k="aiAlerts"`, a.alerts)),
@@ -1053,8 +1057,48 @@ function connectionHtml(): string {
     ...(pairNote ? [text(pairNote)] : []),
     row("Config file", `<button type="button" data-act="import">${icon("refresh-cw", 13)}Import from config.toml</button>`,
       S.imported ? "Already imported" : "Copies host and token from the Python companion's config"),
-  ].join("")) + internetHtml() + usbHtml() + firmwareHtml();
+  ].join("")) + internetHtml() + usbHtml() + firmwareHtml() + boardLogHtml();
 }
+
+// Settings > Board > Board log: the newest lines the board sent over Wi-Fi, polled every 3 s.
+// The poll updates only the #boardlog element, so the card is never re-rendered for new lines.
+let boardLog: string[] = [];
+let boardLogNote = "";
+const BOARD_LOG_EMPTY = "No board log yet. The board sends its log after it connects.";
+
+function boardLogHtml(): string {
+  const empty = boardLog.length === 0;
+  const pre = `<pre class="boardlog" id="boardlog"${empty ? " data-empty" : ""}>${esc(empty ? BOARD_LOG_EMPTY : boardLog.join("\n"))}</pre>`;
+  return card("Board log", "What the board printed, newest last. Updates every 3 s", [
+    `<div class="swr swsl">${pre}</div>`,
+    row("Copy and folder",
+      `<button type="button" data-act="board-log-copy">${icon("copy", 13)}Copy</button> ` +
+      `<button type="button" data-act="board-log-open">${icon("list", 13)}Open folder</button>`,
+      "board.log in Desk Hub's app data folder; the newest 2 MB, older lines in board.log.1"),
+    ...(boardLogNote ? [text(boardLogNote)] : []),
+  ].join(""));
+}
+
+function pollBoardLog() {
+  setInterval(() => {
+    if (section !== "connection") return;
+    api.boardLogTail(200).then(next => {
+      if (JSON.stringify(next) === JSON.stringify(boardLog)) return;
+      const pre = document.getElementById("boardlog");
+      if (!pre) return; // not on screen: the next render shows the lines
+      // Keep the user's text selection: try again on the next tick.
+      const sel = window.getSelection();
+      if (sel && !sel.isCollapsed && sel.anchorNode && pre.contains(sel.anchorNode)) return;
+      const atEnd = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 4;
+      const keep = pre.scrollTop;
+      boardLog = next;
+      pre.textContent = next.length ? next.join("\n") : BOARD_LOG_EMPTY;
+      pre.toggleAttribute("data-empty", next.length === 0);
+      pre.scrollTop = atEnd ? pre.scrollHeight : keep;
+    }).catch(() => undefined);
+  }, 3000);
+}
+pollBoardLog();
 
 /** The board's Internet page: latency, data used and speed tests run by the app. */
 function internetHtml(): string {
@@ -1331,6 +1375,13 @@ async function act(el: HTMLElement) {
     case "step": stepSlider(el.dataset.slider as SliderKey, Number(el.dataset.d)); return;
     case "eye": showToken = !showToken; render(true); return;
     case "claude": await toggleClaude(); return;
+    case "board-log-copy":
+      navigator.clipboard.writeText(boardLog.join("\n")).then(
+        () => { boardLogNote = "Copied the last 200 lines"; }, err => { boardLogNote = String(err); }).finally(() => render(true));
+      return;
+    case "board-log-open":
+      api.boardLogOpen().then(() => { boardLogNote = ""; }, err => { boardLogNote = String(err); }).finally(() => render(true));
+      return;
     case "alert-log-open":
       api.alertLogOpen().then(() => { alertLogNote = ""; }, err => { alertLogNote = String(err); }).finally(() => render(true));
       return;
