@@ -1,6 +1,6 @@
 // Wake word "Computer" on the ESP32-P4 board (wake.h). Data flow:
-//   mic task (audio.c, core 0): 20 ms stereo chunks -> on_mic: AFE feed, one per 32 ms
-//   fetch task (this file, core 0): one AFE fetch per feed -> wake word, VAD, processed audio
+//   mic task (audio.c, core 0): 20 ms stereo chunks -> on_mic: AFE feed, in the AFE's feed size
+//   fetch task (this file, core 0): AFE fetch in the AFE's fetch size, as samples arrive -> wake word, VAD, processed audio
 //   processed audio -> audio_rec_push -> recording -> voice_poll (voice.c) -> upload
 // Every AFE call except fetch runs under s_afe_mx, so no control call races a feed. The fetch
 // task makes the control calls and ends recordings; other tasks only set flags and notify it.
@@ -50,7 +50,7 @@ extern const uint8_t _binary_srmodels_bin_start[];
 extern const uint8_t _binary_srmodels_bin_end[];
 
 #define MIC_CHANNELS 2
-#define FEED_MAX 512          // AFE feed chunk, samples per channel (checked at start)
+#define FEED_MAX 2048         // largest AFE feed chunk, samples per channel (checked at start)
 // Wake word sensitivity, 0.4 to 0.9999: higher = fewer false wakes, harder to trigger.
 // Not tuned on the board yet; change it here after live tests.
 #define WAKE_THRESHOLD 0.6f
@@ -71,10 +71,11 @@ typedef enum { ST_WAKE, ST_BEEP, ST_RECORD } wake_state_t;
 static const esp_afe_sr_iface_t *s_afe;
 static esp_afe_sr_data_t *s_afe_data;
 static int s_feed_n;                       // samples per channel per AFE feed
+static int s_fetch_n;                      // samples per channel per AFE fetch
 static int16_t s_feed[FEED_MAX * MIC_CHANNELS];
 static int s_fill;                         // mic task only: samples collected in s_feed
 static SemaphoreHandle_t s_afe_mx;         // every AFE call except fetch: feed (mic task) and control
-static atomic_int s_pending;               // feeds not yet fetched
+static atomic_int s_pending;               // samples per channel fed but not yet fetched
 static TaskHandle_t s_fetch_task;
 static volatile bool s_ready;              // models and AFE are up
 static volatile bool s_on;                 // the mic-off switch: on = the mic listens
@@ -231,13 +232,15 @@ static bool afe_start(srmodel_list_t *models)
         return false;
     }
     s_feed_n = s_afe->get_feed_chunksize(s_afe_data);
-    if (s_feed_n <= 0 || s_feed_n > FEED_MAX) {
-        reason_fmt("feed chunk %d unsupported", s_feed_n);
-        ESP_LOGE(TAG, "AFE feed chunk %d samples: not supported", s_feed_n);
+    s_fetch_n = s_afe->get_fetch_chunksize(s_afe_data);
+    if (s_feed_n <= 0 || s_feed_n > FEED_MAX || s_fetch_n <= 0) {
+        reason_fmt("chunk feed %d fetch %d unsupported", s_feed_n, s_fetch_n);
+        ESP_LOGE(TAG, "AFE chunks: feed %d, fetch %d samples: not supported", s_feed_n, s_fetch_n);
         return false;
     }
     s_afe->set_wakenet_threshold(s_afe_data, 1, WAKE_THRESHOLD);
-    ESP_LOGI(TAG, "AFE ready: feed %d ms, wake threshold %.2f", s_feed_n * 1000 / 16000, WAKE_THRESHOLD);
+    ESP_LOGI(TAG, "AFE ready: feed %d ms, fetch %d ms, wake threshold %.2f", s_feed_n * 1000 / 16000,
+             s_fetch_n * 1000 / 16000, WAKE_THRESHOLD);
     return true;
 }
 
@@ -250,7 +253,7 @@ static void afe_disable_wakenet(void)
     xSemaphoreGive(s_afe_mx);
 }
 
-// Also drops the feeds not yet fetched: the ring buffer is empty after the reset.
+// Also drops the samples not yet fetched: the ring buffer is empty after the reset.
 static void afe_reset_and_enable(void)
 {
     xSemaphoreTake(s_afe_mx, portMAX_DELAY);
@@ -262,8 +265,8 @@ static void afe_reset_and_enable(void)
 
 // ---- mic side (mic task) ---------------------------------------------------------
 
-// Every 20 ms chunk of the mic (L, R). Collects AFE feed chunks; each feed is counted and the
-// fetch task notified. While paused, nothing is fed.
+// Every 20 ms chunk of the mic (L, R). Collects AFE feed chunks; each feed adds its samples to
+// s_pending and notifies the fetch task. While paused, nothing is fed.
 static void on_mic(const int16_t *lr, int frames)
 {
     if (s_paused) {
@@ -281,7 +284,7 @@ static void on_mic(const int16_t *lr, int frames)
             s_fill = 0;
             xSemaphoreTake(s_afe_mx, portMAX_DELAY);
             s_afe->feed(s_afe_data, s_feed);
-            atomic_fetch_add(&s_pending, 1);   // counted in the same section as the feed
+            atomic_fetch_add(&s_pending, s_feed_n);   // counted in the same section as the feed
             xSemaphoreGive(s_afe_mx);
             xTaskNotify(s_fetch_task, NOTE_FEED, eSetBits);
         }
@@ -465,8 +468,8 @@ static void fetch_task(void *arg)
         // without a timeout (no CPU); on, it wakes every 100 ms for the timers.
         uint32_t notes = 0;
         xTaskNotifyWait(0, 0xFFFFFFFFu, &notes, s_on ? pdMS_TO_TICKS(100) : portMAX_DELAY);
-        while (atomic_load(&s_pending) > 0) {
-            atomic_fetch_sub(&s_pending, 1);
+        while (atomic_load(&s_pending) >= s_fetch_n) {
+            atomic_fetch_sub(&s_pending, s_fetch_n);
             // Timed: the fetch returns (NULL) even when no frame comes, so tick() always runs.
             afe_fetch_result_t *r = s_afe->fetch_with_delay(s_afe_data, pdMS_TO_TICKS(FETCH_WAIT_MS));
             if (r && r->ret_value != ESP_FAIL) on_frame(r);
