@@ -75,6 +75,9 @@ bool audio_rec_start_external(void);
 // stop request, the length cap, or an abort): the recording is then final (audio_rec_finished).
 // n == 0 only checks for a stop.
 bool audio_rec_push(const int16_t *mono, size_t n);
+// Logs the length and peak line of an external recording that audio_rec_push ended. Call it
+// outside the caller's lock (the log is slow); a no-op when nothing ended.
+void audio_rec_log_end(void);
 
 // ---- sounds.c: settings and events ----
 sound_t sound_from_name(const char *name);

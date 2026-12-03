@@ -1,9 +1,13 @@
 // Wake word "Computer" on the ESP32-P4 board (wake.h). Data flow:
-//   mic task (audio.c, core 0): 20 ms stereo chunks -> on_mic: AFE feed, in the AFE's feed size
-//   fetch task (this file, core 0): AFE fetch in the AFE's fetch size, as samples arrive -> wake word, VAD, processed audio
-//   processed audio -> audio_rec_push -> recording -> voice_poll (voice.c) -> upload
+//   mic task (audio.c, core 0): 20 ms stereo chunks -> on_mic: AFE feed, in the AFE's feed size;
+//     during a wake recording also the raw mic mix (L+R, as tap-to-talk) -> audio_rec_push
+//   fetch task (this file, core 0): AFE fetch in the AFE's fetch size, as samples arrive -> wake word, VAD
+//   recording -> voice_poll (voice.c) -> upload
 // Every AFE call except fetch runs under s_afe_mx, so no control call races a feed. The fetch
 // task makes the control calls and ends recordings; other tasks only set flags and notify it.
+// audio_rec_push is called only by the mic task (on_mic), or by the fetch task after s_rec_raw is
+// cleared, both under s_rec_mx: one writer at a time. The mic task never ends a recording itself:
+// a refused push sets s_rec_gone, and the fetch task ends it (tick).
 #include "wake.h"
 
 #include <stdarg.h>
@@ -50,13 +54,16 @@ extern const uint8_t _binary_srmodels_bin_start[];
 extern const uint8_t _binary_srmodels_bin_end[];
 
 #define MIC_CHANNELS 2
-#define FEED_MAX 2048         // largest AFE feed chunk, samples per channel (checked at start)
+#define RAW_CHUNK 320         // frames per mic chunk handed to on_mic (audio.c REC_CHUNK)
+#define FEED_MAX 2048        // largest AFE feed chunk, samples per channel (checked at start)
 // Wake word sensitivity, 0.4 to 0.9999: higher = fewer false wakes, harder to trigger.
 // Not tuned on the board yet; change it here after live tests.
-#define WAKE_THRESHOLD 0.6f
+#define WAKE_THRESHOLD 0.5f
 #define VAD_NOISE_MS 1200     // silence after speech that ends a recording (AFE vad_min_noise_ms)
 #define NO_SPEECH_MS 5000     // a recording with no speech at all is dropped
-#define BEEP_MS 450           // the beep (about 350 ms) plays before the recording starts
+#define REC_SPEECH_DELAY_MS 200 // VAD speech in the first ms of a recording is ignored (the beep's tail)
+#define BEEP_MS 450           // the beep (about 350 ms) plays before the recording may start
+#define BEEP_QUIET_MS 150     // and the recording starts only after this much quiet on the speaker
 #define RESUME_MS 300         // quiet time after a sound or voice reply before listening again
 #define STALL_MS 1000         // a recording without audio for this long is ended
 #define FETCH_WAIT_MS 100     // longest one AFE fetch waits for its frame
@@ -75,6 +82,9 @@ static int s_fetch_n;                      // samples per channel per AFE fetch
 static int16_t s_feed[FEED_MAX * MIC_CHANNELS];
 static int s_fill;                         // mic task only: samples collected in s_feed
 static SemaphoreHandle_t s_afe_mx;         // every AFE call except fetch: feed (mic task) and control
+static SemaphoreHandle_t s_rec_mx;         // every audio_rec_push and the s_rec_raw change (mic task, fetch task)
+static atomic_bool s_rec_raw;              // on_mic pushes the raw mic mix into the recording
+static atomic_bool s_rec_gone;             // the push was refused (recording ended): the fetch task ends it
 static atomic_int s_pending;               // samples per channel fed but not yet fetched
 static TaskHandle_t s_fetch_task;
 static volatile bool s_ready;              // models and AFE are up
@@ -86,7 +96,7 @@ static volatile bool s_paused;             // no feed: a sound, a spoken answer 
 static wake_state_t s_st = ST_WAKE;
 static TickType_t s_t0;                    // start of the beep or of the recording
 static TickType_t s_last_frame;            // last AFE frame in a recording
-static TickType_t s_quiet_since;           // last tick the wake word was held back
+static TickType_t s_quiet_since;           // last tick the wake word was held back (pause), or a sound played (beep)
 static bool s_speech;                      // speech seen in this recording
 static bool s_stopping;                    // the recording was asked to end; the next push reports it
 static const char *s_end_why;
@@ -204,29 +214,52 @@ static srmodel_list_t *install_models(void)
 // channel). False when a model is missing or the AFE does not start.
 static bool afe_start(srmodel_list_t *models)
 {
-    char *wn = esp_srmodel_filter(models, ESP_WN_PREFIX, NULL);
-    char *vad = esp_srmodel_filter(models, ESP_VADN_PREFIX, NULL);
-    if (!wn || !vad) {
-        reason_fmt("models: wake word %s, VAD %s", wn ? "found" : "missing", vad ? "found" : "missing");
-        ESP_LOGE(TAG, "speech models: %s", s_reason);
-        return false;
+    // Tried in order; the first that creates the AFE is used. The wake word is checked on both
+    // beamformer outputs when the chip allows it (2CH_95), else on one (95).
+    static const struct {
+        afe_mode_t mode;
+        det_mode_t det;
+        const char *name;
+    } attempts[] = {
+        {AFE_MODE_HIGH_PERF, DET_MODE_2CH_95, "high perf, wake 2ch 95"},
+        {AFE_MODE_HIGH_PERF, DET_MODE_95, "high perf, wake 95"},
+        {AFE_MODE_LOW_COST, DET_MODE_95, "low cost, wake 95"},
+    };
+    const char *used = NULL;
+    for (size_t i = 0; i < sizeof(attempts) / sizeof(attempts[0]) && !s_afe_data; i++) {
+        // The model names are looked up per attempt: afe_config_free may free the ones a
+        // previous attempt's config held.
+        char *wn = esp_srmodel_filter(models, ESP_WN_PREFIX, NULL);
+        char *vad = esp_srmodel_filter(models, ESP_VADN_PREFIX, NULL);
+        if (!wn || !vad) {
+            reason_fmt("models: wake word %s, VAD %s", wn ? "found" : "missing", vad ? "found" : "missing");
+            ESP_LOGE(TAG, "speech models: %s", s_reason);
+            return false;
+        }
+        afe_config_t *cfg = afe_config_init("MM", models, AFE_TYPE_SR, attempts[i].mode);
+        if (!cfg) {
+            ESP_LOGW(TAG, "AFE config failed (%s)", attempts[i].name);
+            continue;
+        }
+        cfg->memory_alloc_mode = AFE_MEMORY_ALLOC_MORE_PSRAM;
+        cfg->aec_init = false;
+        cfg->vad_init = true;
+        cfg->vad_model_name = vad;
+        cfg->vad_min_noise_ms = VAD_NOISE_MS;
+        cfg->vad_min_speech_ms = 128;
+        cfg->wakenet_model_name = wn;
+        cfg->wakenet_mode = attempts[i].det;
+        if (i == 0) ESP_LOGI(TAG, "wake word model %s, VAD model %s", wn, vad);   // logged before afe_config_free
+        s_afe = esp_afe_handle_from_config(cfg);
+        s_afe_data = s_afe ? s_afe->create_from_config(cfg) : NULL;
+        afe_config_free(cfg);
+        if (s_afe_data) {
+            used = attempts[i].name;
+        } else {
+            s_afe = NULL;
+            ESP_LOGW(TAG, "AFE create failed (%s), trying the next", attempts[i].name);
+        }
     }
-    afe_config_t *cfg = afe_config_init("MM", models, AFE_TYPE_SR, AFE_MODE_LOW_COST);
-    if (!cfg) {
-        reason_fmt("afe config failed");
-        return false;
-    }
-    cfg->memory_alloc_mode = AFE_MEMORY_ALLOC_MORE_PSRAM;
-    cfg->aec_init = false;
-    cfg->vad_init = true;
-    cfg->vad_model_name = vad;
-    cfg->vad_min_noise_ms = VAD_NOISE_MS;
-    cfg->vad_min_speech_ms = 128;
-    cfg->wakenet_model_name = wn;
-    ESP_LOGI(TAG, "wake word model %s, VAD model %s", wn, vad);   // logged before afe_config_free
-    s_afe = esp_afe_handle_from_config(cfg);
-    s_afe_data = s_afe ? s_afe->create_from_config(cfg) : NULL;
-    afe_config_free(cfg);
     if (!s_afe_data) {
         reason_fmt("afe create failed");
         return false;
@@ -239,8 +272,8 @@ static bool afe_start(srmodel_list_t *models)
         return false;
     }
     s_afe->set_wakenet_threshold(s_afe_data, 1, WAKE_THRESHOLD);
-    ESP_LOGI(TAG, "AFE ready: feed %d ms, fetch %d ms, wake threshold %.2f", s_feed_n * 1000 / 16000,
-             s_fetch_n * 1000 / 16000, WAKE_THRESHOLD);
+    ESP_LOGI(TAG, "AFE ready: %s, feed %d ms, fetch %d ms, wake threshold %.2f", used,
+             s_feed_n * 1000 / 16000, s_fetch_n * 1000 / 16000, WAKE_THRESHOLD);
     return true;
 }
 
@@ -253,22 +286,56 @@ static void afe_disable_wakenet(void)
     xSemaphoreGive(s_afe_mx);
 }
 
-// Also drops the samples not yet fetched: the ring buffer is empty after the reset.
-static void afe_reset_and_enable(void)
+// Drops the samples not yet fetched, the AFE's buffered audio, and its VAD state (reset_vad, so
+// the beep's speech does not carry into the recording). The wake word keeps its state (on or off).
+static void afe_flush(void)
 {
     xSemaphoreTake(s_afe_mx, portMAX_DELAY);
     s_afe->reset_buffer(s_afe_data);
-    s_afe->enable_wakenet(s_afe_data);
+    if (s_afe->reset_vad) s_afe->reset_vad(s_afe_data);
     atomic_store(&s_pending, 0);
+    xSemaphoreGive(s_afe_mx);
+}
+
+// Also drops the samples not yet fetched: the ring buffer is empty after the reset.
+static void afe_reset_and_enable(void)
+{
+    afe_flush();
+    xSemaphoreTake(s_afe_mx, portMAX_DELAY);
+    s_afe->enable_wakenet(s_afe_data);
     xSemaphoreGive(s_afe_mx);
 }
 
 // ---- mic side (mic task) ---------------------------------------------------------
 
+// Pushes the raw mic mix (L+R, saturated, as the tap-to-talk recording) into the wake recording.
+// Runs in the mic task only. A refused push ends the recording's audio: the fetch task ends it.
+static void push_raw(const int16_t *lr, int frames)
+{
+    int16_t mono[RAW_CHUNK];
+    while (frames > 0) {
+        const int n = frames < RAW_CHUNK ? frames : RAW_CHUNK;
+        for (int i = 0; i < n; i++) {
+            int m = lr[2 * i] + lr[2 * i + 1];
+            mono[i] = (int16_t)(m > 32767 ? 32767 : m < -32768 ? -32768 : m);
+        }
+        xSemaphoreTake(s_rec_mx, portMAX_DELAY);
+        if (atomic_load(&s_rec_raw) && !audio_rec_push(mono, (size_t)n)) {
+            atomic_store(&s_rec_raw, false);
+            atomic_store(&s_rec_gone, true);
+        }
+        xSemaphoreGive(s_rec_mx);
+        lr += n * MIC_CHANNELS;
+        frames -= n;
+    }
+}
+
 // Every 20 ms chunk of the mic (L, R). Collects AFE feed chunks; each feed adds its samples to
-// s_pending and notifies the fetch task. While paused, nothing is fed.
+// s_pending and notifies the fetch task. While paused, nothing is fed. A wake recording gets the
+// raw mix of every chunk (push_raw), whether or not the AFE is fed.
 static void on_mic(const int16_t *lr, int frames)
 {
+    if (atomic_load(&s_rec_raw)) push_raw(lr, frames);
     if (s_paused) {
         s_fill = 0;
         return;
@@ -293,8 +360,19 @@ static void on_mic(const int16_t *lr, int frames)
 
 // ---- fetch side (fetch task) -----------------------------------------------------
 
+// Stops the raw push. After it returns, the mic task pushes nothing more (both take s_rec_mx),
+// so the fetch task may end the recording.
+static void raw_stop(void)
+{
+    xSemaphoreTake(s_rec_mx, portMAX_DELAY);
+    atomic_store(&s_rec_raw, false);
+    xSemaphoreGive(s_rec_mx);
+}
+
 static void back_to_wake(void)
 {
+    raw_stop();
+    atomic_store(&s_rec_gone, false);
     s_st = ST_WAKE;
     s_stopping = false;
     s_paused = false;
@@ -303,8 +381,17 @@ static void back_to_wake(void)
 
 static void rec_ended(void)
 {
+    audio_rec_log_end();   // the recording's sample and peak line (logged outside s_rec_mx)
     ESP_LOGI(TAG, "recording over (%s) after %u ms", s_end_why ? s_end_why : "stopped", (unsigned)ms_since(s_t0));
     back_to_wake();
+}
+
+// audio_rec_push(NULL, 0) ends a dropped recording (audio.c). Under s_rec_mx like every push.
+static void rec_finish_dropped(void)
+{
+    xSemaphoreTake(s_rec_mx, portMAX_DELAY);
+    audio_rec_push(NULL, 0);
+    xSemaphoreGive(s_rec_mx);
 }
 
 // Asks the recording to end. A drop also closes the voice panel; the next audio_rec_push reports
@@ -345,6 +432,9 @@ static void wake_pause_check(void)
 
 static void start_recording(void)
 {
+    // The beep's audio is still in the AFE (its ring and VAD): flushed before the recording.
+    // The wake word stays off (wake_heard disabled it).
+    afe_flush();
     if (!audio_rec_start_external()) {
         ESP_LOGW(TAG, "recording: microphone unavailable");
         display_lock();
@@ -353,6 +443,10 @@ static void start_recording(void)
         back_to_wake();
         return;
     }
+    xSemaphoreTake(s_rec_mx, portMAX_DELAY);
+    atomic_store(&s_rec_gone, false);
+    atomic_store(&s_rec_raw, true);   // from here on, on_mic pushes every chunk
+    xSemaphoreGive(s_rec_mx);
     s_st = ST_RECORD;
     s_t0 = xTaskGetTickCount();
     s_last_frame = s_t0;
@@ -363,7 +457,7 @@ static void start_recording(void)
 }
 
 // The wake word was heard: the panel shows "Listening", the beep plays, and the recording
-// starts after it (tick() -> start_recording()).
+// starts after it and BEEP_QUIET_MS of quiet (tick() -> start_recording()).
 static void wake_heard(const afe_fetch_result_t *r)
 {
     ESP_LOGI(TAG, "wake word %d heard, volume %.1f dBFS", r->wake_word_index, r->data_volume);
@@ -382,21 +476,13 @@ static void wake_heard(const afe_fetch_result_t *r)
     audio_play(SOUND_BEEP);
 }
 
+// The audio is not handled here: on_mic pushes the raw mic mix (push_raw). This only reads the VAD.
 static void record_frame(const afe_fetch_result_t *r)
 {
     s_last_frame = xTaskGetTickCount();
-    if (!s_speech && r->vad_state == VAD_SPEECH) {
+    if (!s_speech && ms_since(s_t0) >= REC_SPEECH_DELAY_MS && r->vad_state == VAD_SPEECH) {
         s_speech = true;
         ESP_LOGI(TAG, "speech started after %u ms", (unsigned)ms_since(s_t0));
-        // The audio the VAD held back, so the first word is complete.
-        if (r->vad_cache_size > 0 && !audio_rec_push(r->vad_cache, (size_t)r->vad_cache_size / 2)) {
-            rec_ended();
-            return;
-        }
-    }
-    if (r->data_size > 0 && !audio_rec_push(r->data, (size_t)r->data_size / 2)) {
-        rec_ended();   // stopped by a tap, the page, or the cap
-        return;
     }
     if (s_stopping) return;
     if (s_speech && r->vad_state == VAD_SILENCE) {
@@ -432,7 +518,8 @@ static void tick(void)
         } else {
             if (s_st == ST_RECORD) {
                 end_recording("mic off", true);
-                audio_rec_push(NULL, 0);   // finishes the dropped recording
+                raw_stop();
+                rec_finish_dropped();      // finishes the dropped recording
                 rec_ended();
             }
             s_st = ST_WAKE;
@@ -444,14 +531,24 @@ static void tick(void)
         if (s_on) wake_pause_check();
         break;
     case ST_BEEP:
-        if (ms_since(s_t0) >= BEEP_MS) start_recording();
+        // Waits out the beep and any other sound: the recording starts after BEEP_QUIET_MS of quiet.
+        if (audio_output_busy() || ms_since(s_t0) < BEEP_MS) {
+            s_quiet_since = xTaskGetTickCount();
+        } else if (ms_since(s_quiet_since) >= BEEP_QUIET_MS) {
+            start_recording();
+        }
         break;
     case ST_RECORD:
+        if (atomic_load(&s_rec_gone)) {   // the mic task's push was refused: the recording ended
+            rec_ended();
+            break;
+        }
         if (ms_since(s_last_frame) >= STALL_MS) {
             ESP_LOGW(TAG, "recording: no audio for %d ms", STALL_MS);
             s_end_why = "stalled";
+            raw_stop();
             audio_rec_abort();
-            audio_rec_push(NULL, 0);   // ends it dropped: the panel shows the error
+            rec_finish_dropped();      // ends it dropped: the panel shows the error
             rec_ended();
         }
         break;
@@ -504,8 +601,9 @@ void wake_init(void)
         return;
     }
     s_afe_mx = xSemaphoreCreateMutex();
-    if (!s_afe_mx) reason_fmt("no semaphore");
-    srmodel_list_t *models = s_afe_mx ? install_models() : NULL;
+    s_rec_mx = xSemaphoreCreateMutex();
+    if (!s_afe_mx || !s_rec_mx) reason_fmt("no semaphore");
+    srmodel_list_t *models = s_afe_mx && s_rec_mx ? install_models() : NULL;
     if (!models || !afe_start(models)) {
         ESP_LOGE(TAG, "wake word off: the speech models did not start");
         return;
