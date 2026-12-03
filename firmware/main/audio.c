@@ -56,6 +56,10 @@ static volatile size_t s_rec_len;      // published by the release store of s_re
 // other's, so a sound and a recording never both see the I2S port free.
 static atomic_bool s_rec_running, s_rec_stop, s_rec_drop, s_rec_done;
 static atomic_bool s_rec_external;     // wake.c pushes the samples (audio_rec_push); the mic task stores nothing
+static atomic_bool s_rec_log_due;      // an external recording ended in audio_rec_push: audio_rec_log_end logs it
+static size_t s_rec_log_n;             // that recording's snapshot (taken at the refusal, under the caller's lock)
+static int s_rec_log_peak_l, s_rec_log_peak_r;
+static bool s_rec_log_drop;
 static atomic_bool s_playing;          // the audio task has the output device open (or is about to)
 static volatile int s_rec_level;
 static int s_peak_l, s_peak_r;         // mic task only, during a raw recording
@@ -373,19 +377,35 @@ static int level_from(uint64_t sq, int frames)
     return v < 0 ? 0 : v > 100 ? 100 : v;
 }
 
-// Ends the recording in progress. The samples are kept unless it failed or was dropped.
-static void rec_finish(bool failed)
+// The end-of-recording log line: length and peaks only, never the audio itself.
+static void rec_log_line(size_t n, int peak_l, int peak_r, bool failed, bool dropped)
+{
+    ESP_LOGI(TAG, "recorded %u samples (%u ms), peak L %d R %d%s%s", (unsigned)n, (unsigned)(n * 1000 / RATE),
+             peak_l, peak_r, failed ? ", failed" : "", dropped ? ", dropped" : "");
+}
+
+static void rec_log(bool failed)
+{
+    rec_log_line(s_rec_len, s_peak_l, s_peak_r, failed, atomic_load(&s_rec_drop));
+}
+
+// Ends the recording's state (no log). The samples are kept unless it failed or was dropped.
+static void rec_end_state(bool failed)
 {
     const size_t n = s_rec_len;
-    // Length and peaks only: never the audio itself.
-    ESP_LOGI(TAG, "recorded %u samples (%u ms), peak L %d R %d%s%s", (unsigned)n, (unsigned)(n * 1000 / RATE),
-             s_peak_l, s_peak_r, failed ? ", failed" : "", atomic_load(&s_rec_drop) ? ", dropped" : "");
     s_rec_level = 0;
     // Release: s_rec_len and the samples are visible to whoever sees s_rec_done.
     if (!failed && !atomic_load(&s_rec_drop) && n > 0) atomic_store_explicit(&s_rec_done, true, memory_order_release);
     // After s_rec_done (seq_cst, so also a release): a reader that sees "not running"
     // also sees "done". voice_poll() reads running first for that reason.
     atomic_store(&s_rec_running, false);
+}
+
+// Ends the recording in progress, with its log line (the mic task's raw recordings).
+static void rec_finish(bool failed)
+{
+    rec_log(failed);
+    rec_end_state(failed);
 }
 
 // Opens the ES7210 and drops its power-up pop. False when it does not open.
@@ -547,6 +567,7 @@ bool audio_mic_available(void)
 static bool rec_begin(bool external)
 {
     if (atomic_load(&s_rec_running)) return false;
+    atomic_store(&s_rec_log_due, false);   // a stale log from an earlier external recording is not ours
     if (!s_rec_buf) {
         s_rec_buf = heap_caps_malloc(REC_MAX * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
         if (!s_rec_buf) {
@@ -588,13 +609,26 @@ bool audio_rec_push(const int16_t *mono, size_t n)
 {
     if (!atomic_load(&s_rec_running) || !atomic_load(&s_rec_external)) return false;
     if (atomic_load(&s_rec_stop) || s_rec_len >= REC_MAX) {
-        rec_finish(false);
+        // Called under wake.c's lock: no log here; audio_rec_log_end() logs the snapshot outside.
+        // The snapshot is taken now: a tap-to-talk recording may start before the log runs.
+        s_rec_log_n = s_rec_len;
+        s_rec_log_peak_l = s_peak_l;
+        s_rec_log_peak_r = s_peak_r;
+        s_rec_log_drop = atomic_load(&s_rec_drop);
+        atomic_store(&s_rec_log_due, true);
+        rec_end_state(false);
         return false;
     }
     if (!mono || n == 0) return true;   // only checks for a stop
     if (n > REC_MAX - s_rec_len) n = REC_MAX - s_rec_len;
     int64_t sq = 0;
-    for (size_t i = 0; i < n; i++) sq += (int64_t)mono[i] * mono[i];
+    int peak = 0;
+    for (size_t i = 0; i < n; i++) {
+        sq += (int64_t)mono[i] * mono[i];
+        if (abs(mono[i]) > peak) peak = abs(mono[i]);
+    }
+    // Mono samples: the one peak is reported for both sides of the log line.
+    if (peak > s_peak_l) s_peak_l = s_peak_r = peak;
     memcpy(s_rec_buf + s_rec_len, mono, n * sizeof(int16_t));
     s_rec_len += n;
     s_rec_level = level_from((uint64_t)sq, (int)n);
@@ -622,6 +656,11 @@ void audio_rec_abort(void)
     atomic_store(&s_rec_drop, true);
     atomic_store(&s_rec_stop, true);
     atomic_store(&s_rec_done, false);
+}
+
+void audio_rec_log_end(void)
+{
+    if (atomic_exchange(&s_rec_log_due, false)) rec_log_line(s_rec_log_n, s_rec_log_peak_l, s_rec_log_peak_r, false, s_rec_log_drop);
 }
 
 bool audio_rec_active(void)
